@@ -270,8 +270,8 @@ func WritePacket(w io.Writer, addr Addr, payload []byte) error {
 	return err
 }
 
-// ReadPacket reads one length-prefixed datagram into buf, which must hold MaxPacket
-// bytes, and returns its address and payload.
+// ReadPacket returns the address and a payload backed by buf. If the payload
+// does not fit, it discards the datagram and returns io.ErrShortBuffer.
 func ReadPacket(r io.Reader, buf []byte) (Addr, []byte, error) {
 	var size [2]byte
 	if _, err := io.ReadFull(r, size[:]); err != nil {
@@ -280,6 +280,9 @@ func ReadPacket(r io.Reader, buf []byte) (Addr, []byte, error) {
 	n := int(binary.BigEndian.Uint16(size[:]))
 	if n == 0 {
 		return Addr{}, nil, fmt.Errorf("%w: empty", ErrBadPacket)
+	}
+	if n > len(buf) {
+		return readPacketWithSmallBuffer(r, buf, n)
 	}
 	if _, err := io.ReadFull(r, buf[:n]); err != nil {
 		if err == io.EOF {
@@ -293,4 +296,37 @@ func ReadPacket(r io.Reader, buf []byte) (Addr, []byte, error) {
 		return Addr{}, nil, fmt.Errorf("%w: %v", ErrBadPacket, err)
 	}
 	return addr, buf[n-packet.Len() : n], nil
+}
+
+func readPacketWithSmallBuffer(r io.Reader, buf []byte, size int) (Addr, []byte, error) {
+	// The address is part of the wire length, not part of the caller's payload.
+	frame := &io.LimitedReader{R: r, N: int64(size)}
+	addr, addrErr := readAddr(frame)
+	if addrErr != nil && addrErr != errBadAddr && frame.N > 0 {
+		if addrErr == io.EOF {
+			addrErr = io.ErrUnexpectedEOF
+		}
+		return Addr{}, nil, addrErr
+	}
+	short := frame.N > int64(len(buf))
+	var err error
+	if addrErr != nil || short {
+		_, err = io.Copy(io.Discard, frame)
+	} else {
+		buf = buf[:frame.N]
+		_, err = io.ReadFull(frame, buf)
+	}
+	if err != nil && err != io.EOF {
+		return Addr{}, nil, err
+	}
+	if frame.N != 0 {
+		return Addr{}, nil, io.ErrUnexpectedEOF
+	}
+	if addrErr != nil {
+		return Addr{}, nil, fmt.Errorf("%w: %v", ErrBadPacket, addrErr)
+	}
+	if short {
+		return Addr{}, nil, io.ErrShortBuffer
+	}
+	return addr, buf, nil
 }

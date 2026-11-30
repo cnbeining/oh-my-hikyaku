@@ -95,10 +95,10 @@ func TestHandshakeRoundTrip(t *testing.T) {
 func sealChunk(c *Conn, payload []byte) []byte {
 	var length [2]byte
 	binary.BigEndian.PutUint16(length[:], uint16(len(payload)))
-	buf := c.seal.Seal(nil, c.sealNonce[:], length[:], nil)
-	increment(&c.sealNonce)
-	buf = c.seal.Seal(buf, c.sealNonce[:], payload, nil)
-	increment(&c.sealNonce)
+	buf := c.tx.aead.Seal(nil, c.tx.nonce[:], length[:], nil)
+	increment(&c.tx.nonce)
+	buf = c.tx.aead.Seal(buf, c.tx.nonce[:], payload, nil)
+	increment(&c.tx.nonce)
 	return buf
 }
 
@@ -238,14 +238,15 @@ func TestReplayedHelloRejected(t *testing.T) {
 func clientWithHello(conn net.Conn, psk, hello []byte) (*Conn, error) {
 	c := newConn(conn)
 	c.r = bufio.NewReaderSize(conn, readBuffer)
+	c.readState = aeadClientAwaitAck
 	c.psk = psk
 	c.clientSalt = make([]byte, saltSize)
 	rand.Read(c.clientSalt)
 	var err error
-	if c.seal, err = newAEAD(psk, c.clientSalt, "hikyaku c2s"); err != nil {
+	if c.tx, err = newAEADDirection(psk, c.clientSalt, "hikyaku c2s"); err != nil {
 		return nil, err
 	}
-	return c, c.writeWithPrefix(c.clientSalt, hello, 0)
+	return c, c.writeWithPrefix(c.clientSalt, hello, false)
 }
 
 func TestHelloVersion(t *testing.T) {
@@ -260,8 +261,12 @@ func TestHelloVersion(t *testing.T) {
 		if r := <-result; r.err != nil {
 			t.Fatal(r.err)
 		}
+		before := client.LastData()
 		if err := client.awaitAck(); err != nil {
 			t.Fatalf("acknowledgement: %v", err)
+		}
+		if client.readState != aeadHeader || !client.Acked() || !client.LastData().Equal(before) {
+			t.Fatalf("ACK: state=%s, acked=%t, changed LastData=%t", client.readState, client.Acked(), !client.LastData().Equal(before))
 		}
 	})
 	t.Run("the old hello with a timestamp is rejected", func(t *testing.T) {
@@ -412,6 +417,75 @@ func TestControlMessages(t *testing.T) {
 	exchange(server, client, CtrlPong, atClient)
 }
 
+func TestAEADReadTransitions(t *testing.T) {
+	c := &Conn{readState: aeadClientAwaitAck}
+	if c.transitionRead(aeadPending) || c.readState != aeadClientAwaitAck {
+		t.Fatal("awaiting ACK accepted a transition directly to pending")
+	}
+	for _, next := range []aeadReadState{aeadHeader, aeadHeader, aeadPending, aeadPending, aeadHeader, aeadPending} {
+		from := c.readState
+		if !c.transitionRead(next) || c.readState != next {
+			t.Fatalf("%s -> %s rejected", from, next)
+		}
+	}
+	want := errors.New("read failed")
+	if err := c.failRead(want); err != want || c.readState != aeadFailed {
+		t.Fatalf("pending -> failed: state=%s, err=%v", c.readState, err)
+	}
+	for _, next := range []aeadReadState{aeadClientAwaitAck, aeadHeader, aeadPending, aeadFailed} {
+		if c.transitionRead(next) || c.readState != aeadFailed {
+			t.Fatalf("failed -> %s accepted", next)
+		}
+	}
+	if n, err := c.Read(make([]byte, 1)); n != 0 || err != want {
+		t.Fatalf("read after failure: %d, %v", n, err)
+	}
+}
+
+type fsmWriteConn struct {
+	net.Conn
+	write func([]byte) (int, error)
+}
+
+func (c fsmWriteConn) Write(b []byte) (int, error) { return c.write(b) }
+
+func TestAEADWriteFailureIsSticky(t *testing.T) {
+	for _, writeErr := range []error{nil, errors.New("socket write failed")} {
+		want := writeErr
+		if want == nil {
+			want = io.ErrShortWrite
+		}
+		t.Run(want.Error(), func(t *testing.T) {
+			calls := 0
+			c, err := ClientHandshake(fsmWriteConn{write: func(b []byte) (int, error) {
+				calls++
+				if calls <= 2 { // hello and the first data write
+					return len(b), nil
+				}
+				return 1, writeErr
+			}}, newPSK())
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := c.LastSent()
+			if n, err := c.Write([]byte("ok")); n != 2 || err != nil || !c.LastSent().After(before) {
+				t.Fatalf("successful write: %d, %v, LastSent=%v", n, err, c.LastSent())
+			}
+			sent := c.LastSent()
+			if n, err := c.Write([]byte("fails")); n != 0 || err != want || c.writeState != aeadWriteFailed {
+				t.Fatalf("failed write: %d, %v, state=%d", n, err, c.writeState)
+			}
+			nonce := c.tx.nonce
+			if n, err := c.Write([]byte("retry")); n != 0 || err != want {
+				t.Fatalf("write after failure: %d, %v", n, err)
+			}
+			if err := c.WriteControl(CtrlPing, nil); err != want || calls != 3 || c.tx.nonce != nonce || !c.LastSent().Equal(sent) {
+				t.Fatalf("after failure: err=%v, socket calls=%d, nonce=%x, LastSent=%v", err, calls, c.tx.nonce, c.LastSent())
+			}
+		})
+	}
+}
+
 // The server's acknowledgement must be its first chunk, so a control message ahead of
 // it fails the handshake instead of reaching the control handler.
 func TestControlBeforeAckRejected(t *testing.T) {
@@ -423,30 +497,33 @@ func TestControlBeforeAckRejected(t *testing.T) {
 	}
 	handled := make(chan byte, 1)
 	client.OnControl(func(cmd byte, _ []byte) { handled <- cmd })
-	go func() {
-		s := newConn(serverRaw)
-		clientSalt := make([]byte, saltSize)
-		if _, err := io.ReadFull(serverRaw, clientSalt); err != nil {
-			return
-		}
-		s.open, _ = newAEAD(psk, clientSalt, "hikyaku c2s")
-		if _, err := s.readHello(); err != nil {
-			return
-		}
-		serverSalt := make([]byte, saltSize)
-		rand.Read(serverSalt)
-		s.seal, _ = newAEAD(psk, append(serverSalt, clientSalt...), "hikyaku s2c")
-		s.writeWithPrefix(serverSalt, []byte{CtrlGoAway, GoAwayShutdown, 0}, controlFlag)
-		s.writeWithPrefix(nil, []byte{helloVersion}, 0)
-	}()
-	client.SetReadDeadline(time.Now().Add(2 * time.Second))
+	s := newConn(serverRaw)
+	serverSalt := make([]byte, saltSize)
+	rand.Read(serverSalt)
+	s.tx, err = newAEADDirection(psk, append(serverSalt, client.clientSalt...), "hikyaku s2c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeWithPrefix(serverSalt, []byte{CtrlGoAway, GoAwayShutdown, 0}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.writeWithPrefix(nil, []byte{helloVersion}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
 	_, err = client.Read(make([]byte, 1))
 	var netErr net.Error
 	if err == nil || errors.As(err, &netErr) && netErr.Timeout() {
 		t.Fatalf("read %v, want the handshake to fail", err)
 	}
-	if client.Acked() {
-		t.Fatal("acknowledged after a control message came first")
+	if client.Acked() || client.readState != aeadFailed || client.ReadErr() != err {
+		t.Fatalf("rejected ACK: state=%s, acked=%t, sticky error=%v", client.readState, client.Acked(), client.ReadErr())
+	}
+	nonce := client.rx.nonce
+	if n, retryErr := client.Read(make([]byte, 1)); n != 0 || retryErr != err || client.rx.nonce != nonce {
+		t.Fatalf("read retried a failed ACK: %d, %v, nonce=%x", n, retryErr, client.rx.nonce)
 	}
 	select {
 	case cmd := <-handled:
