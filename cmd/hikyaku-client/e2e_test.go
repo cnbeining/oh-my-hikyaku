@@ -1,70 +1,42 @@
 package main
 
 import (
-	std_bufio "bufio"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/SukkaW/hikyaku/client"
+	"github.com/SukkaW/hikyaku/internal/testutil"
+	"github.com/SukkaW/hikyaku/proxy"
 	"github.com/things-go/go-socks5/statute"
 )
 
-func startServer(t testing.TB, psk string) string {
+func startClient(t testing.TB, server string, psk []byte) socksClient {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "hikyaku-server")
-	if out, err := exec.Command("go", "build", "-o", bin, "github.com/SukkaW/hikyaku/cmd/hikyaku-server").CombinedOutput(); err != nil {
-		t.Fatalf("build server: %v\n%s", err, out)
-	}
-	cmd := exec.Command(bin, "-listen", "127.0.0.1:0", "-psk", psk)
-	stderr, err := cmd.StderrPipe()
+	c, err := client.New(client.Options{Server: server, PSK: psk, Carriers: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		cmd.Process.Kill()
-		cmd.Wait()
-	})
-
-	addr := make(chan string, 1)
-	go func() {
-		scanner := std_bufio.NewScanner(stderr)
-		for scanner.Scan() {
-			if _, after, ok := strings.Cut(scanner.Text(), "listening on "); ok {
-				addr <- after
-			}
-		}
-	}()
-	select {
-	case a := <-addr:
-		return a
-	case <-time.After(10 * time.Second):
-		t.Fatal("server did not start")
-		return ""
-	}
-}
-
-func startClient(t testing.TB, server string, psk []byte) socksClient {
-	t.Helper()
-	p := newPool(server, psk, 2)
+	t.Cleanup(func() { c.Close() })
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { ln.Close() })
-	go (&inbound{pool: p}).serve(ln)
+	go (&inbound{client: c}).serve(ln)
 	return socksClient{addr: ln.Addr().String()}
 }
 
@@ -72,26 +44,9 @@ func TestEndToEnd(t *testing.T) {
 	key := make([]byte, 32)
 	rand.Read(key)
 	psk := base64.StdEncoding.EncodeToString(key)
-	client := startClient(t, startServer(t, psk), []byte(psk))
+	client := startClient(t, testutil.StartServer(t, psk), []byte(psk))
 
-	t.Run("fetch", func(t *testing.T) {
-		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			io.WriteString(w, "hello through hikyaku")
-		}))
-		defer origin.Close()
-		httpClient := &http.Client{Transport: &http.Transport{
-			DialContext: client.DialContext,
-		}}
-		resp, err := httpClient.Get(origin.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
-		if string(body) != "hello through hikyaku" {
-			t.Fatalf("body %q", body)
-		}
-	})
+	t.Run("fetch", func(t *testing.T) { checkE2EFetch(t, client, true) })
 
 	t.Run("cancel", func(t *testing.T) {
 		origin, err := net.Listen("tcp", "127.0.0.1:0")
@@ -149,50 +104,7 @@ func TestEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("udp", func(t *testing.T) {
-		echo, err := net.ListenPacket("udp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer echo.Close()
-		go func() {
-			buf := make([]byte, 1500)
-			for {
-				n, addr, err := echo.ReadFrom(buf)
-				if err != nil {
-					return
-				}
-				echo.WriteTo(buf[:n], addr)
-			}
-		}()
-		control, relay, err := client.associate()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer control.Close()
-		pc, err := net.DialUDP("udp", nil, relay)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer pc.Close()
-		datagram, err := statute.NewDatagram(echo.LocalAddr().String(), []byte("ping"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := pc.Write(datagram.Bytes()); err != nil {
-			t.Fatal(err)
-		}
-		pc.SetReadDeadline(time.Now().Add(5 * time.Second))
-		got := make([]byte, 64)
-		n, err := pc.Read(got)
-		if err != nil {
-			t.Fatal(err)
-		}
-		reply, err := statute.ParseDatagram(got[:n])
-		if err != nil || string(reply.Data) != "ping" || reply.DstAddr.String() != echo.LocalAddr().String() {
-			t.Fatalf("udp echo %q from %s, %v; want ping from %s", reply.Data, reply.DstAddr.String(), err, echo.LocalAddr())
-		}
-	})
+	t.Run("udp", func(t *testing.T) { checkE2EUDPEcho(t, client) })
 
 	t.Run("answer while an upload is blocked", func(t *testing.T) {
 		origin, err := net.Listen("tcp", "127.0.0.1:0")
@@ -344,6 +256,168 @@ func TestEndToEnd(t *testing.T) {
 	})
 }
 
+const (
+	e2ePSK = "subprocess-test-key"
+	e2eSNI = "custom-sni.example.test"
+)
+
+func writeE2EConfig(t *testing.T, contents string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func startConfiguredE2EServer(t *testing.T, mode, settings string) (addr, pin string) {
+	t.Helper()
+	config := writeE2EConfig(t, fmt.Sprintf("listen: 127.0.0.1:0\npsk: %s\ntransport: %s\n", e2ePSK, mode)+settings)
+	addr, pin = testutil.StartConfiguredServer(t, "-config", config)
+	if _, err := proxy.ParseSPKIPin(pin); err != nil {
+		t.Fatalf("server startup TLS pin %q: %v", pin, err)
+	}
+	return addr, pin
+}
+
+func startConfiguredE2EClient(t *testing.T, bin, server, mode, settings, rejection string) socksClient {
+	t.Helper()
+	config := writeE2EConfig(t, fmt.Sprintf("listen: 127.0.0.1:0\nserver: %q\npsk: %s\ncarriers: 1\ntransport: %s\n", server, e2ePSK, mode)+settings)
+	var client socksClient
+	testutil.StartProcess(t, exec.Command(bin, "-config", config), func(line string) bool {
+		if _, addr, ok := strings.Cut(line, "SOCKS5 listening on "); ok {
+			client.addr = addr
+		}
+		return client.addr != "" && (rejection == "" || strings.Contains(line, rejection))
+	})
+	return client
+}
+
+func TestE2ETLSAutoCertAndPin(t *testing.T) {
+	checkE2EAutoCert(t, "tls", "")
+}
+
+func TestE2EWebSocketOverTLS(t *testing.T) {
+	checkE2EAutoCert(t, "ws", "ws: {path: /ws/}\n")
+}
+
+func checkE2EAutoCert(t *testing.T, mode, ws string) {
+	t.Helper()
+	server, pin := startConfiguredE2EServer(t, mode, "tls: {auto_cert: true}\n"+ws)
+	bin := testutil.BuildBinary(t, "hikyaku-client")
+	settings := fmt.Sprintf("tls: {server_name: %s, pin: %q}\n", e2eSNI, pin) + ws
+	client := startConfiguredE2EClient(t, bin, server, mode, settings, "")
+	t.Run("fetch", func(t *testing.T) { checkE2EFetch(t, client, true) })
+	t.Run("udp", func(t *testing.T) { checkE2EUDPEcho(t, client) })
+}
+
+func TestE2ETLSDecoupledVerifyNameAndInsecure(t *testing.T) {
+	const verifyName = "certificate.example.test"
+	identity := testutil.NamedCert(t, verifyName)
+	server, pin := startConfiguredE2EServer(t, "tls", fmt.Sprintf("tls: {cert: %q, key: %q}\n", identity.CertFile, identity.KeyFile))
+	bin := testutil.BuildBinary(t, "hikyaku-client")
+	digest, err := proxy.ParseSPKIPin(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest[0] ^= 1
+	wrongPin := "sha256/" + base64.StdEncoding.EncodeToString(digest[:])
+	for _, tc := range []struct {
+		name, trust, rejection string
+	}{
+		{"verify name with custom CA", fmt.Sprintf("verify_name: %s, ca: %q", verifyName, identity.CertFile), ""},
+		{"insecure", "insecure: true", ""},
+		{"wrong pin", fmt.Sprintf("pin: %q", wrongPin), "server SPKI pin mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := fmt.Sprintf("tls: {server_name: %s, %s}\n", e2eSNI, tc.trust)
+			client := startConfiguredE2EClient(t, bin, server, "tls", settings, tc.rejection)
+			checkE2EFetch(t, client, tc.rejection == "")
+		})
+	}
+}
+
+func checkE2EFetch(t *testing.T, client socksClient, wantSuccess bool) {
+	t.Helper()
+	const want = "hello through hikyaku"
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, want)
+	}))
+	defer origin.Close()
+	httpClient := &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(&url.URL{Scheme: "socks5", Host: client.addr}),
+		},
+	}
+	defer httpClient.CloseIdleConnections()
+	resp, err := httpClient.Get(origin.URL)
+	if resp != nil {
+		defer resp.Body.Close()
+	}
+	if !wantSuccess {
+		if err == nil || !strings.Contains(err.Error(), "host unreachable") {
+			t.Fatalf("HTTP fetch with wrong pin: %v; want SOCKS5 host unreachable", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != want || resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP fetch: status %s, body %q, error %v; want 200 with %q", resp.Status, body, err, want)
+	}
+}
+
+func checkE2EUDPEcho(t *testing.T, client socksClient) {
+	t.Helper()
+	echo, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		buf := make([]byte, 1500)
+		n, addr, err := echo.ReadFrom(buf)
+		if err == nil {
+			echo.WriteTo(buf[:n], addr)
+		}
+	}()
+	control, relay, err := client.associate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer control.Close()
+	pc, err := net.DialUDP("udp", nil, relay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if err := pc.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	dst := echo.LocalAddr().String()
+	datagram, err := statute.NewDatagram(dst, []byte("ping"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pc.Write(datagram.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 64)
+	n, err := pc.Read(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := statute.ParseDatagram(got[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(reply.Data) != "ping" || reply.DstAddr.String() != dst {
+		t.Fatalf("UDP echo %q from %s; want ping from %s", reply.Data, reply.DstAddr.String(), dst)
+	}
+}
+
 func TestUDPIdle(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -393,7 +467,7 @@ func TestUDPIdleCountsReplies(t *testing.T) {
 	key := make([]byte, 32)
 	rand.Read(key)
 	psk := base64.StdEncoding.EncodeToString(key)
-	client := startClient(t, startServer(t, psk), []byte(psk))
+	client := startClient(t, testutil.StartServer(t, psk), []byte(psk))
 
 	control, relay, err := client.associate()
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/SukkaW/hikyaku/client"
 	"github.com/SukkaW/hikyaku/proxy"
 	"github.com/things-go/go-socks5"
 	"github.com/things-go/go-socks5/statute"
@@ -30,7 +31,7 @@ var udpTimeouts = map[int]time.Duration{
 var errNotConn = errors.New("SOCKS5 writer is not a connection")
 
 type inbound struct {
-	pool *pool
+	client *client.Client
 }
 
 func (h *inbound) serve(ln net.Listener) error {
@@ -50,12 +51,12 @@ func (remoteResolver) Resolve(ctx context.Context, _ string) (context.Context, n
 	return ctx, nil, nil
 }
 
-func (h *inbound) connect(_ context.Context, writer io.Writer, request *socks5.Request) error {
+func (h *inbound) connect(ctx context.Context, writer io.Writer, request *socks5.Request) error {
 	conn, ok := writer.(net.Conn)
 	if !ok {
 		return errNotConn
 	}
-	stream, err := newReplayStream(h, toAddr(*request.DestAddr))
+	stream, err := h.client.DialTCP(ctx, toAddr(*request.DestAddr))
 	if err != nil {
 		socks5.SendReply(writer, statute.RepHostUnreachable, nil)
 		return err
@@ -76,7 +77,7 @@ func (h *inbound) connect(_ context.Context, writer io.Writer, request *socks5.R
 // as long as the client's control connection (RFC 1928 section 7), or until no
 // packet has passed in either direction for its idle timeout (see udpIdle), and
 // udpTimeout before its first packet.
-func (h *inbound) associate(_ context.Context, writer io.Writer, request *socks5.Request) error {
+func (h *inbound) associate(ctx context.Context, writer io.Writer, request *socks5.Request) error {
 	conn, ok := writer.(net.Conn)
 	if !ok {
 		return errNotConn
@@ -93,16 +94,12 @@ func (h *inbound) associate(_ context.Context, writer io.Writer, request *socks5
 		return err
 	}
 	defer udp.Close()
-	_, stream, err := h.pool.openStream()
+	stream, err := h.client.OpenUDP(ctx)
 	if err != nil {
 		socks5.SendReply(writer, statute.RepServerFailure, nil)
 		return err
 	}
 	defer stream.Close()
-	if _, err := stream.Write(proxy.UDPRequest); err != nil {
-		socks5.SendReply(writer, statute.RepServerFailure, nil)
-		return err
-	}
 	if err := socks5.SendReply(writer, statute.RepSuccess, udp.LocalAddr()); err != nil {
 		return err
 	}
@@ -136,7 +133,7 @@ func (h *inbound) associate(_ context.Context, writer io.Writer, request *socks5
 			client.Store(from)
 			active.Store(time.Now().UnixNano())
 			idle = udpIdle(idle, d.DstAddr.Port)
-			if err := proxy.WritePacket(stream, toAddr(d.DstAddr), d.Data); err != nil {
+			if err := stream.WritePacket(toAddr(d.DstAddr), d.Data); err != nil {
 				if errors.Is(err, proxy.ErrBadPacket) {
 					continue
 				}
@@ -148,7 +145,7 @@ func (h *inbound) associate(_ context.Context, writer io.Writer, request *socks5
 		defer conn.Close()
 		buf := make([]byte, proxy.MaxPacket)
 		for {
-			source, payload, err := proxy.ReadPacket(stream, buf)
+			source, payload, err := stream.ReadPacket(buf)
 			if errors.Is(err, proxy.ErrBadPacket) {
 				continue
 			}

@@ -5,6 +5,8 @@ import (
 	"io"
 	"net"
 	"testing"
+
+	"github.com/SukkaW/hikyaku/internal/testutil"
 )
 
 // BenchmarkSOCKSDownload measures the client's whole download path: SOCKS5, the
@@ -12,7 +14,7 @@ import (
 // runs as a separate process, so a CPU profile shows the client's work alone.
 func BenchmarkSOCKSDownload(b *testing.B) {
 	psk := "socks-download-benchmark"
-	client := startClient(b, startServer(b, psk), []byte(psk))
+	client := startClient(b, testutil.StartServer(b, psk), []byte(psk))
 	origin, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		b.Fatal(err)

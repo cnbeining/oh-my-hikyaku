@@ -1,34 +1,47 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"log"
 	"net"
+	"os"
+
+	"github.com/SukkaW/hikyaku/client"
+	"github.com/SukkaW/hikyaku/proxy"
 )
 
-func main() {
-	listen := flag.String("listen", "127.0.0.1:1080", "SOCKS5 listen address")
-	server := flag.String("server", "", "server address (host:port)")
-	psk := flag.String("psk", "", "pre-shared key, any string")
-	carriers := flag.Int("carriers", 4, "maximum number of carriers")
-	flag.Parse()
+func warnInsecure(transport *proxy.ClientTransport) {
+	if transport.Insecure() {
+		log.Print("WARNING: outer TLS certificate verification is disabled (-tls-insecure / tls.insecure: true)")
+	}
+}
 
-	if *server == "" {
-		log.Fatal("-server is required")
+func main() {
+	args := os.Args[1:]
+	cfg, transport, err := loadClientConfig(args)
+	if errors.Is(err, flag.ErrHelp) {
+		return
 	}
-	if *psk == "" {
-		log.Fatal("-psk is required")
+	if err != nil {
+		log.Fatal(err)
 	}
-	if *carriers < 1 {
-		log.Fatal("-carriers must be at least 1")
+	warnInsecure(transport)
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		log.Fatal(err)
 	}
-	ln, err := net.Listen("tcp", *listen)
+	c, err := client.New(client.Options{Server: cfg.Server, PSK: []byte(cfg.PSK), Carriers: cfg.Carriers, Transport: transport})
 	if err != nil {
 		log.Fatal(err)
 	}
 	log.Printf("SOCKS5 listening on %s", ln.Addr())
-	p := newPool(*server, []byte(*psk), *carriers)
-	p.warm()
-	h := &inbound{pool: p}
-	log.Fatal(h.serve(ln))
+	c.Warm()
+	if cfg.configPath != "" {
+		installReload(args, cfg, c)
+	}
+	h := &inbound{client: c}
+	err = h.serve(ln)
+	c.Close()
+	log.Fatal(err)
 }
