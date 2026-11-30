@@ -1,6 +1,6 @@
 version: 2
 
-project_name: hikyaku
+project_name: oh-my-hikyaku
 
 builds:
   - id: hikyaku-server
@@ -55,25 +55,11 @@ archives:
         formats:
           - zip
 
+checksum:
+  name_template: "checksums.txt"
+
 release:
   prerelease: auto
-
-brews:
-  - name: hikyaku
-    repository:
-      owner: SukkaW
-      name: homebrew-tap
-      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
-    commit_author:
-      name: SukkaBot
-      email: "{{ .Env.HOMEBREW_GIT_MAIL }}"
-    skip_upload: auto
-    directory: Formula
-    homepage: https://github.com/SukkaW/hikyaku
-    description: High-performance multiplexing proxy, fast and reliable even on in-flight Wi-Fi
-    license: MIT
-    install: |
-      bin.install "hikyaku-server"
-      bin.install "hikyaku-client"
-    test: |
-      system bin/"hikyaku-server", "-h"
+  extra_files:
+    - glob: ./ios/build/OhMyHikyaku.ipa
+    - glob: ./ios/build/OhMyHikyaku.ipa.sha256
