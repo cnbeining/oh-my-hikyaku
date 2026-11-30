@@ -1,6 +1,17 @@
-<h1 align="center">🏃‍♂️ hikyaku</h1>
+<h1 align="center">🏃‍♂️ Oh My Hikyaku</h1>
 <p align="center"><sup>(飛脚, ひきゃく, <em>courier</em> in Japanese)</sup></p>
 <p align="center">A high-performance multiplexing proxy that stays lightning fast and highly reliable everywhere,<br />from fiber broadband to lossy in-flight Wi-Fi.</p>
+
+**Oh My Hikyaku** is a fork of [`SukkaW/hikyaku`](https://github.com/SukkaW/hikyaku), retaining the `github.com/SukkaW/hikyaku` Go module path and MIT license. It adds:
+
+- **Outer carriers:** `raw` (default, compatible with upstream v0), `tls` (TLS 1.3 over TCP), and `ws` (WebSocket over TLS 1.3, or loopback behind Nginx/Caddy).
+- **Decoupled TLS identity:** independent `-server` dial target, wire `server_name` (`-tls-sni`), and `verify_name`, with optional `ca`, SPKI `pin: sha256/...`, or explicit `insecure: true`. AnyTLS-style `auto_cert: true` persists a server identity and prints its SPKI pin on startup.
+- **Strict YAML and reload:** `-config` uses defaults < YAML < CLI overrides; `SIGHUP` reloads settings while old client carriers drain.
+- **Explicit state machines:** `WSConnFSM`, `AEADReadFSM`/`AEADWriteFSM`, `CarrierFSM`/`preludeState`, `ReplayStreamFSM`, and `ServerLifecycleFSM` decouple ownership across carrier, replay, and shutdown lifecycles.
+- **Embeddable packages:** `client/` and `mobile/`, plus an iOS `with_low_memory` profile with 8 MiB / 128 KiB smux windows, one carrier, and a 24 MiB Go memory limit.
+- **Native iOS local proxy:** the zero-extension SwiftUI app provides SOCKS5 and HTTP proxies, silent-audio background keep-alive, and live SNI reload for use with Shadowrocket or the iOS Wi-Fi HTTP proxy.
+
+Upstream features include:
 
 - With **0-RTT**, every new connection saves a full round trip, especially noticeable on high-latency links like the 600 ms on satellite in-flight Wi-Fi.
 - With **dynamic record sizing**, responses start arriving sooner, especially on lossy links, while large downloads still run at full speed.
@@ -22,6 +33,14 @@
 [PROTOCOL.md](PROTOCOL.md)
 
 ## Install
+
+Build this fork from its checkout to use the additions above:
+
+```sh
+go install ./cmd/hikyaku-server ./cmd/hikyaku-client
+```
+
+The following installation methods fetch **upstream**, not this fork.
 
 **Homebrew**
 
@@ -46,20 +65,26 @@ go install github.com/SukkaW/hikyaku/cmd/hikyaku-client@latest
 
 **Server**
 
-Run the server on a host the client can reach over TCP. Any string works as the pre-shared key.
+Run the server on a host the client can reach over TCP. Any nonempty string works as the pre-shared key.
 
 ```sh
 # minimal server example
 hikyaku-server -psk 'your-psk'
 # full configuration example
-hikyaku-server -listen ':8444' -psk 'your-psk' -dns 'https://1.1.1.1/dns-query' -dns 'tls://8.8.8.8' -dns 'h3://1.0.0.1/dns-query'
+hikyaku-server -listen ':8444' -psk 'your-psk' -dns 'https://dns.example.net/dns-query' -dns 'tls://203.0.113.10' -dns 'h3://dns.example.net/dns-query'
 ```
 
-| Flag      | Default             | Description                                                                                                                                                                                          |
-| --------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-listen` | `:8444`             | Address to listen on for clients                                                                                                                                                                     |
-| `-psk`    | (required)          | Pre-shared key; the client must use the same one                                                                                                                                                     |
-| `-dns`    | the system resolver | DNS server for destinations; repeat it to use several. An IP, or a `udp://`, `tcp://`, `tls://`, `https://`, `quic://`, `h3://` or `sdns://` address. The server's hosts file is still checked first |
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-config` | empty | YAML configuration file |
+| `-listen` | `:8444` | Address to listen on for clients |
+| `-psk` | (required) | Pre-shared key; the client must use the same one |
+| `-dns` | the system resolver | DNS server for destinations; repeat it to use several. An IP, or a `udp://`, `tcp://`, `tls://`, `https://`, `quic://`, `h3://` or `sdns://` address. The server's hosts file is still checked first |
+| `-transport` | `raw` | Carrier transport: `raw`, `tls`, or `ws` |
+| `-tls-cert` | empty | TLS certificate chain PEM file |
+| `-tls-key` | empty | TLS private key PEM file |
+| `-tls-auto-cert` | `false` | Use a persistent, locally generated self-signed certificate instead of a certificate/key pair |
+| `-ws-path` | `/ws/` | WebSocket upgrade path |
 
 On Linux, the server uses BBR congestion control when the kernel has BBR and either the server runs as root, or `bbr` is the system default or listed in `net.ipv4.tcp_allowed_congestion_control`. Otherwise it logs a warning for each client connection and uses the system default.
 
@@ -74,15 +99,90 @@ hikyaku-client -server 203.0.113.10:8444 -psk 'your-psk'
 hikyaku-client -listen 127.0.0.1:11080 -server 203.0.113.10:8444 -psk 'your-psk' -carriers 8
 
 # test the SOCKS5 proxy through the client
-curl --socks5-hostname 127.0.0.1:1080 https://example.com
+curl --socks5-hostname 127.0.0.1:11080 https://example.com
 ```
 
-| Flag        | Default          | Description                                                     |
-| ----------- | ---------------- | --------------------------------------------------------------- |
-| `-listen`   | `127.0.0.1:1080` | SOCKS5 listen address                                           |
-| `-server`   | (required)       | Server address, `host:port`                                     |
-| `-psk`      | (required)       | Pre-shared key, the same as the server's                        |
-| `-carriers` | `4`              | Maximum number of active connections to the server (at least 1) |
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-config` | empty | YAML configuration file |
+| `-listen` | `127.0.0.1:1080` | SOCKS5 listen address |
+| `-server` | (required) | Server address, `host:port` |
+| `-psk` | (required) | Pre-shared key, the same as the server's |
+| `-carriers` | `4` (`1` with `with_low_memory`) | Maximum number of active connections to the server (at least 1) |
+| `-transport` | `raw` | Carrier transport: `raw`, `tls`, or `ws` |
+| `-tls-sni` | empty | Outer TLS SNI; defaults to the server host if it is a DNS name |
+| `-tls-verify-name` | empty | Certificate verification name; defaults to the server host |
+| `-tls-ca` | empty | CA PEM file for outer TLS; otherwise use system roots |
+| `-tls-pin` | empty | Verify the leaf certificate's SPKI pin instead of PKI |
+| `-tls-insecure` | `false` | Disable outer TLS certificate verification |
+| `-ws-path` | `/ws/` | WebSocket request path |
+| `-ws-host` | empty | WebSocket Host header override; defaults to the server address |
+
+## TLS / WebSocket & YAML Configuration
+
+Carrier transport defaults to `raw`. The client and server can instead use TLS 1.3 or WebSocket over TLS 1.3. YAML decoding is strict and accepts one document. Configuration precedence is **defaults < YAML `-config` < explicit CLI flags**; for example, with `transport: tls` or `ws` in the YAML, use `hikyaku-client -config client.yaml -tls-sni alias.example.net`. Explicit CLI flags remain in effect on reload. Explicit TLS flags require `tls` or `ws` (except server `-tls-auto-cert=false`), and WebSocket flags require `ws`. When the client transport is `raw`, inactive YAML TLS and WebSocket settings are discarded. CLI `-dns` flags replace the YAML `dns` list. Relative certificate, key, and CA paths in YAML are relative to the YAML file; CLI paths are relative to the working directory.
+
+**Option A: TLS with a persistent self-signed identity**
+
+`server.yaml`:
+```yaml
+listen: ':8444'
+psk: 'your-psk'
+transport: tls
+tls:
+  auto_cert: true
+```
+
+Run `hikyaku-server -config server.yaml` and copy the logged `TLS pin` to `client.yaml` through a trusted channel:
+
+```yaml
+server: '203.0.113.10:8444'
+psk: 'your-psk'
+transport: tls
+tls:
+  pin: 'sha256/<base64-SPKI-digest-from-server-log>'
+```
+
+Run `hikyaku-client -config client.yaml`. AutoCert is locally generated, not ACME: the combined certificate and private key persist at `<config-path>.auto.pem`, or under `hikyaku/server.auto.pem` in the user's configuration directory without `-config`. Protect this file and retain it across restarts. Pin verification checks the leaf certificate's validity and SHA-256 SPKI digest instead of the PKI chain and hostname; changing the key changes the pin.
+
+Alternatively, configure `tls: {cert: server.crt, key: server.key}` on the server (without `auto_cert`). For a certificate valid for `relay.example.net`, the client can independently choose its wire SNI and verified identity:
+
+```yaml
+server: '203.0.113.10:8444'
+psk: 'your-psk'
+transport: tls
+tls:
+  server_name: alias.example.net
+  verify_name: relay.example.net
+  # ca: ca.pem  # optional; replaces the system root pool
+```
+
+`pin` and `insecure` are mutually exclusive, and neither can be combined with PKI-specific options (`verify_name` or `ca`). `verify_name` and `ca` can be used together, and `server_name` can be used with any trust mode. `-tls-insecure` or `tls.insecure: true` leaves the outer TLS server identity unverified; the inner Hikyaku PSK authentication and AEAD encryption still run.
+
+**Option B: WebSocket**
+
+Set `transport: ws` on both sides and, optionally, `ws: {path: /ws/}` on each. For direct TLS, configure the server's certificate/key or `auto_cert` and the client's trust as above. The client always connects using TLS. Alternatively, a TLS-terminating reverse proxy can forward WebSocket upgrades to a server with no TLS certificate configured and `listen: '127.0.0.1:8444'`; plaintext WebSocket is allowed only on loopback. The proxy must forward the configured path. The client may set `ws: {host: relay.example.net}` to override the HTTP Host header independently of TLS SNI.
+
+On Unix, when started with `-config`, both programs reload on `SIGHUP` without stopping their listeners. The server applies validated settings to newly accepted carriers; existing carriers keep their old settings. The client validates a replacement carrier before switching, then drains old carriers so existing streams can finish. Failed reloads leave the active configuration unchanged. Changing server `listen` or `transport`, or client `listen`, `carriers`, or `transport`, requires a restart. Coordinate PSK and transport-related changes on both sides.
+
+## iOS App (`OhMyHikyaku.ipa`) & Shadowrocket
+
+On macOS, install Xcode command-line tools, Go, and gomobile/gobind, then build the iOS 15+ arm64 app:
+
+```sh
+go install github.com/sagernet/gomobile/cmd/{gomobile,gobind}@v0.1.13
+./ios/build_ipa.sh
+# Optional bundle identifier:
+BUNDLE_ID=com.example.ohmyhikyaku ./ios/build_ipa.sh
+```
+
+The script packages `ios/build/OhMyHikyaku.ipa` without signing it; sign and sideload it with your preferred tool.
+
+1. Enter the server `host:port` and matching PSK in Oh My Hikyaku. The app defaults to `tls`, while the server defaults to `raw`: select matching transports. For `auto_cert`, copy the logged SPKI pin through a trusted channel. Enable **Background Keep-Alive (Silent Audio)** and start the tunnel. Silent audio does not guarantee iOS will never suspend the app.
+2. In Shadowrocket, add a `Socks5` node at `127.0.0.1` port `1080` (or the app’s configured SOCKS5 port).
+3. At the top of Shadowrocket Rules, add `DOMAIN` and/or `IP-CIDR` `DIRECT` rules for the relay dial hostname and its IP addresses to prevent a routing loop, for example `DOMAIN,relay.example.net,DIRECT` and `IP-CIDR,203.0.113.10/32,DIRECT`. Replace these with your actual relay endpoints. Set Global Routing to `Config` and select the SOCKS5 node.
+
+Alternatively, configure the iOS Wi-Fi network’s Manual HTTP Proxy as `127.0.0.1` port `8080` (or the configured HTTP port). The local listeners are unauthenticated and loopback-only; this app is not a system VPN. **Apply SNI** reloads carrier settings without rebinding listeners; restart the tunnel after changing local ports. Clear conflicting TLS fields before switching trust modes or to raw.
 
 **Surge for Mac**
 
@@ -237,12 +337,4 @@ Out of 110 per system and profile: 10 first requests, 60 parallel requests, 30 r
 
 ----
 
-**hikyaku** © [Sukka](https://github.com/SukkaW), Authored and maintained by Sukka with help from contributors ([list](https://github.com/SukkaW/hikyaku/graphs/contributors)).
-
-> [Personal Website](https://skk.moe) · [Blog](https://blog.skk.moe) · GitHub [@SukkaW](https://github.com/SukkaW) · Telegram Channel [@SukkaChannel](https://t.me/SukkaChannel) · Mastodon [@sukka@acg.mn](https://acg.mn/@sukka) · Twitter [@isukkaw](https://twitter.com/isukkaw) · BlueSky [@skk.moe](https://bsky.app/profile/skk.moe)
-
-<p align="center">
-  <a href="https://github.com/sponsors/SukkaW/">
-    <img src="https://sponsor.cdn.skk.moe/sponsors.svg"/>
-  </a>
-</p>
+Upstream **hikyaku** © [Sukka](https://github.com/SukkaW) and [contributors](https://github.com/SukkaW/hikyaku/graphs/contributors).

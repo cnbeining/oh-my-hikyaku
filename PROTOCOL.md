@@ -33,6 +33,10 @@ Control chunks carry messages about the carrier itself, outside the multiplexing
 
 The protocol does not try to hide that it is in use.
 
+### Outer carrier transports
+
+The carrier may use `raw` TCP, TLS 1.3, or WebSocket over TLS 1.3. A TLS-terminating reverse proxy may also forward WebSocket to a loopback-only plaintext WebSocket server. The client and server must agree on the envelope (and WebSocket path). These envelopes do not change the Hikyaku v0 inner byte stream: `client_salt`, encrypted hello, AEAD chunks, control frames, and smux v2 frames remain byte-for-byte unchanged inside the transport. Outer TLS and WebSocket setup precedes the inner handshake.
+
 ### 1.1. Conventions and Terms
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this document are to be interpreted as described in BCP 14 [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174) when, and only when, they appear in all capitals, as shown here.
