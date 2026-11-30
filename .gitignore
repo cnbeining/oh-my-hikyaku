@@ -1,5 +1,9 @@
 /dist/
 /build/
+/apple/
+/ios/build/
+/ios/HikyakuMobile.xcframework/
+*.ipa
 
 # Local test artifacts
 *.pcap
