@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -26,112 +28,312 @@ const (
 	idleTimeout = 60 * time.Second
 )
 
-// live tracks open carriers, so a server that is shutting down can tell each client.
-var live = struct {
-	sync.Mutex
-	carriers  map[*proxy.Conn]*smux.Session
-	goingAway bool
-}{carriers: make(map[*proxy.Conn]*smux.Session)}
-
 var goAwayBody = func() []byte {
 	const reason = "server shutting down"
 	return append([]byte{proxy.GoAwayShutdown, byte(len(reason))}, reason...)
 }()
 
-func main() {
-	listen := flag.String("listen", ":8444", "carrier listen address")
-	psk := flag.String("psk", "", "pre-shared key, any string")
-	var servers []string
-	flag.Func("dns", "DNS server for destinations, repeatable: an IP, or a udp://, tcp://, tls://, https://, quic://, h3:// or sdns:// address (default: the system resolver)", func(s string) error {
-		servers = append(servers, s)
-		return nil
-	})
-	flag.Parse()
+// Each accepted carrier keeps its snapshot for the lifetime of its streams.
+type serverRuntime struct {
+	psk       []byte
+	transport *proxy.ServerTransport
+	out       *outbound
+}
 
-	if *psk == "" {
-		log.Fatal("-psk is required")
+type serverState uint8
+
+const (
+	serverServing serverState = iota
+	serverDraining
+	serverStopped
+)
+
+func (s serverState) String() string {
+	switch s {
+	case serverServing:
+		return "serving"
+	case serverDraining:
+		return "draining"
+	case serverStopped:
+		return "stopped"
+	default:
+		return fmt.Sprintf("serverState(%d)", s)
 	}
-	out := newOutbound()
-	if len(servers) > 0 {
-		r, err := newDNSResolver(servers)
-		if err != nil {
-			log.Fatal(err)
+}
+
+type carrierTokenState uint8
+
+const (
+	tokenHandshaking carrierTokenState = iota
+	tokenActive
+	tokenReleased
+)
+
+type carrierToken struct {
+	raw net.Conn
+
+	// Guarded by the owning FSM's mutex.
+	state carrierTokenState
+	pc    *proxy.Conn
+	sess  *smux.Session
+}
+
+// ServerLifecycleFSM owns admission, runtime publication, and shutdown for one listener.
+type ServerLifecycleFSM struct {
+	ln net.Listener
+	mu sync.Mutex
+
+	state  serverState
+	rt     *serverRuntime
+	tokens map[*carrierToken]struct{} // includes handshaking and active carriers
+	empty  chan struct{}              // closed when the last enrolled carrier leaves during drain
+	done   chan struct{}              // closed when stop finishes closing the listener and carriers
+}
+
+func newServerLifecycle(ln net.Listener, rt *serverRuntime) *ServerLifecycleFSM {
+	return &ServerLifecycleFSM{
+		ln: ln, rt: rt, tokens: make(map[*carrierToken]struct{}),
+		empty: make(chan struct{}), done: make(chan struct{}),
+	}
+}
+
+// transition checks the state change; the caller holds life.mu.
+func (life *ServerLifecycleFSM) transition(to serverState) bool {
+	switch life.state {
+	case serverServing:
+		if to != serverDraining && (to != serverStopped || len(life.tokens) != 0) {
+			return false
 		}
-		out.dialer.resolve = r.lookup
+	case serverDraining:
+		if to != serverStopped {
+			return false
+		}
+	default:
+		return false
 	}
+	life.state = to
+	return true
+}
 
-	ln, err := net.Listen("tcp", *listen)
+func (life *ServerLifecycleFSM) enroll(raw net.Conn) (*carrierToken, *serverRuntime, bool) {
+	life.mu.Lock()
+	defer life.mu.Unlock()
+	if life.state != serverServing {
+		return nil, nil, false
+	}
+	tok := &carrierToken{raw: raw, state: tokenHandshaking}
+	life.tokens[tok] = struct{}{}
+	return tok, life.rt, true
+}
+
+func (life *ServerLifecycleFSM) promote(tok *carrierToken, pc *proxy.Conn, sess *smux.Session) (shouldGoAway, ok bool) {
+	life.mu.Lock()
+	defer life.mu.Unlock()
+	if _, enrolled := life.tokens[tok]; !enrolled || tok.state != tokenHandshaking || life.state == serverStopped || pc == nil || sess == nil {
+		return false, false
+	}
+	tok.state, tok.pc, tok.sess = tokenActive, pc, sess
+	return life.state == serverDraining, true
+}
+
+func (life *ServerLifecycleFSM) release(tok *carrierToken) {
+	life.mu.Lock()
+	defer life.mu.Unlock()
+	if _, enrolled := life.tokens[tok]; !enrolled {
+		return
+	}
+	tok.state, tok.pc, tok.sess = tokenReleased, nil, nil
+	delete(life.tokens, tok)
+	if life.state == serverDraining && len(life.tokens) == 0 {
+		close(life.empty)
+	}
+}
+
+func (life *ServerLifecycleFSM) swapRuntime(next *serverRuntime) *serverRuntime {
+	life.mu.Lock()
+	defer life.mu.Unlock()
+	if life.state != serverServing {
+		return nil
+	}
+	prev := life.rt
+	life.rt = next
+	return prev
+}
+
+func main() {
+	opts, err := parseServerFlags(flag.NewFlagSet(os.Args[0], flag.ExitOnError), os.Args[1:])
 	if err != nil {
 		log.Fatal(err)
 	}
+	cfg, rt, err := opts.load(nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	life := newServerLifecycle(ln, rt)
+	if opts.path != "" {
+		installReload(func() {
+			if err := reloadServer(opts, cfg, life); err != nil {
+				log.Printf("SIGHUP: reload failed: %v", err)
+			}
+		})
+	}
+	logTLSIdentity(rt.transport)
 	log.Printf("listening on %s", ln.Addr())
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-signals
-		ln.Close()
-		goAway()
-		os.Exit(0)
-	}()
-	if err := serve(ln, []byte(*psk), out); !errors.Is(err, net.ErrClosed) {
+	defer signal.Stop(signals)
+	served := make(chan error, 1)
+	go func() { served <- life.serve() }()
+	select {
+	case <-signals:
+		life.stop()
+		err = <-served
+	case err = <-served:
+		life.stop()
+	}
+	if !errors.Is(err, net.ErrClosed) {
 		log.Fatal(err)
 	}
-	// The listener closed on a signal; the handler exits once carriers have gone away.
-	select {}
 }
 
-// goAway tells every client its carriers are going away, then gives their streams up
-// to shutdownGrace to finish.
-func goAway() {
-	live.Lock()
-	live.goingAway = true
-	for c := range live.carriers {
-		// A carrier whose writes are stuck must not hold up the others.
-		go c.WriteControl(proxy.CtrlGoAway, goAwayBody)
+func logTLSIdentity(t *proxy.ServerTransport) {
+	if t.UsesTLS() {
+		log.Printf("TLS pin: %s (certificate: %q)", t.Pin(), t.CertPath())
 	}
-	told := len(live.carriers)
-	live.Unlock()
-	log.Printf("shutting down: told %d carriers to go away", told)
-	deadline := time.Now().Add(shutdownGrace)
-	for time.Now().Before(deadline) {
-		// Counted afresh each time, so carriers that join during shutdown get the grace too.
-		live.Lock()
-		streams := 0
-		for _, session := range live.carriers {
-			streams += session.NumStreams()
+}
+
+func reloadServer(opts serverOptions, initial ServerConfig, life *ServerLifecycleFSM) error {
+	_, next, err := opts.load(&initial)
+	if err != nil {
+		return err
+	}
+	// Existing carriers still use the old outbound. Its upstreams clean up once unreachable.
+	prev := life.swapRuntime(next)
+	if prev == nil {
+		return errors.New("server is shutting down")
+	}
+	log.Print("SIGHUP: server configuration reloaded")
+	if next.transport.Pin() != prev.transport.Pin() || next.transport.CertPath() != prev.transport.CertPath() {
+		logTLSIdentity(next.transport)
+	}
+	return nil
+}
+
+// stop seals admission before notifying carriers, then waits for release or expiry.
+func (life *ServerLifecycleFSM) stop() {
+	life.mu.Lock()
+	if life.state != serverServing {
+		life.mu.Unlock()
+		<-life.done
+		return
+	}
+	defer close(life.done)
+	if life.transition(serverStopped) {
+		life.mu.Unlock()
+		life.ln.Close()
+		return
+	}
+	life.transition(serverDraining)
+	grace := time.NewTimer(shutdownGrace)
+	defer grace.Stop()
+	carriers := make([]*proxy.Conn, 0, len(life.tokens))
+	for tok := range life.tokens {
+		if tok.state == tokenActive {
+			carriers = append(carriers, tok.pc)
 		}
-		live.Unlock()
-		if streams == 0 {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+	}
+	life.mu.Unlock()
+
+	life.ln.Close()
+	log.Printf("shutting down: sending GOAWAY to %d carriers", len(carriers))
+	for _, pc := range carriers {
+		// A carrier whose writes are stuck must not hold up the others.
+		go pc.WriteControl(proxy.CtrlGoAway, goAwayBody)
+	}
+	select {
+	case <-life.empty:
+	case <-grace.C:
+	}
+	life.closeRemaining()
+}
+
+func (life *ServerLifecycleFSM) closeRemaining() {
+	life.mu.Lock()
+	life.transition(serverStopped)
+	remaining := make([]net.Conn, 0, len(life.tokens))
+	for tok := range life.tokens {
+		remaining = append(remaining, tok.raw)
+	}
+	life.mu.Unlock()
+
+	// Closing raw sockets interrupts both handshakes and blocked carrier writes.
+	for _, raw := range remaining {
+		raw.Close()
 	}
 }
 
 func serve(ln net.Listener, psk []byte, out *outbound) error {
-	ln = proxy.KeepAccepting(ln)
+	transport, err := proxy.NewServerTransport(proxy.ServerTransportConfig{Mode: proxy.TransportRaw})
+	if err != nil {
+		return err
+	}
+	return newServerLifecycle(ln, &serverRuntime{psk: psk, transport: transport, out: out}).serve()
+}
+
+func (life *ServerLifecycleFSM) serve() error {
+	ln := proxy.KeepAccepting(life.ln)
 	replay := proxy.NewReplayFilter()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return err
 		}
-		go serveCarrier(conn, psk, replay, out)
+		tok, rt, ok := life.enroll(conn)
+		if !ok {
+			conn.Close()
+			continue
+		}
+		go life.serveCarrier(tok, rt, replay)
 	}
 }
 
-func serveCarrier(conn net.Conn, psk []byte, replay *proxy.ReplayFilter, out *outbound) {
-	defer conn.Close()
-	if err := proxy.TuneCarrier(conn); err != nil {
-		log.Printf("carrier %s: %v", conn.RemoteAddr(), err)
+func acceptCarrier(raw net.Conn, rt *serverRuntime, replay *proxy.ReplayFilter) (*proxy.Conn, error) {
+	if err := proxy.TuneCarrier(raw); err != nil {
+		log.Printf("carrier %s: %v", raw.RemoteAddr(), err)
 	}
-	conn.SetDeadline(time.Now().Add(handshakeTimeout))
-	c, err := proxy.ServerHandshake(conn, psk, replay)
+	deadline := time.Now().Add(handshakeTimeout)
+	if err := raw.SetDeadline(deadline); err != nil {
+		return nil, fmt.Errorf("set handshake deadline: %w", err)
+	}
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	conn, err := rt.transport.Wrap(ctx, raw)
 	if err != nil {
-		log.Printf("carrier %s: handshake: %v", conn.RemoteAddr(), err)
+		return nil, fmt.Errorf("transport: %w", err)
+	}
+	c, err := proxy.ServerHandshake(conn, rt.psk, replay)
+	if err != nil {
+		return nil, fmt.Errorf("handshake: %w", err)
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return nil, fmt.Errorf("clear handshake deadline: %w", err)
+	}
+	return c, nil
+}
+
+func (life *ServerLifecycleFSM) serveCarrier(tok *carrierToken, rt *serverRuntime, replay *proxy.ReplayFilter) {
+	defer life.release(tok)
+	raw := tok.raw
+	defer raw.Close()
+	c, err := acceptCarrier(raw, rt, replay)
+	if err != nil {
+		log.Printf("carrier %s: %v", raw.RemoteAddr(), err)
 		return
 	}
-	conn.SetDeadline(time.Time{})
 	pongs := make(chan []byte, 8)
 	streams := newStreams()
 	c.OnControl(func(cmd byte, body []byte) {
@@ -149,25 +351,23 @@ func serveCarrier(conn net.Conn, psk []byte, replay *proxy.ReplayFilter, out *ou
 	})
 	session, err := smux.Server(c, proxy.MuxConfig())
 	if err != nil {
-		log.Printf("carrier %s: %v", conn.RemoteAddr(), err)
+		log.Printf("carrier %s: %v", raw.RemoteAddr(), err)
 		return
 	}
 	defer session.Close()
-	live.Lock()
-	live.carriers[c] = session
-	// A carrier that finished its handshake after goAway began still has to hear it.
-	goingAway := live.goingAway
-	live.Unlock()
-	if goingAway {
+	shouldGoAway, ok := life.promote(tok, c, session)
+	if !ok {
+		return
+	}
+	if shouldGoAway {
 		go c.WriteControl(proxy.CtrlGoAway, goAwayBody)
 	}
-	defer func() {
-		live.Lock()
-		delete(live.carriers, c)
-		live.Unlock()
-	}()
 	go answerPings(c, session, pongs)
 	go closeWhenIdle(c, session, idleTimeout)
+	serveStreams(c, session, streams, rt.out)
+}
+
+func serveStreams(c *proxy.Conn, session *smux.Session, streams *streams, out *outbound) {
 	for {
 		stream, err := session.AcceptStream()
 		if err != nil {
