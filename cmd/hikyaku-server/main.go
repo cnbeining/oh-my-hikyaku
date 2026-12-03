@@ -380,7 +380,7 @@ func serveStreams(c *proxy.Conn, session *smux.Session, streams *streams, out *o
 		}
 		go func() {
 			defer streams.remove(rs.ID())
-			out.handle(rs)
+			out.handle(rs, c.DRSOverhead())
 		}()
 	}
 }

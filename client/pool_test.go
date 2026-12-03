@@ -192,7 +192,15 @@ func TestPoolTransport(t *testing.T) {
 			if err := poolStep(t, "outer handshake", peer.wrapped); err != nil || peer.sni != tc.cfg.ServerName {
 				t.Fatalf("outer handshake: SNI %q, want %q (err %v)", peer.sni, tc.cfg.ServerName, err)
 			}
-			poolEcho(t, poolEchoStream(t, p), "stream payload")
+			stream := poolEchoStream(t, p)
+			wantOverhead := 22
+			if peer.transport.Mode() == proxy.TransportWS {
+				wantOverhead = 30
+			}
+			if got := DRSOverhead(stream); got != wantOverhead {
+				t.Errorf("relay overhead = %d, want %d", got, wantOverhead)
+			}
+			poolEcho(t, stream, "stream payload")
 			if !c.conn.Acked() {
 				t.Fatal("stream answered without Hikyaku acknowledgement")
 			}

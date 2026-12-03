@@ -24,7 +24,7 @@ func newOutbound() *outbound {
 	return &outbound{dialer: newRaceDialer()}
 }
 
-func (o *outbound) handle(stream net.Conn) {
+func (o *outbound) handle(stream net.Conn, overhead int) {
 	defer stream.Close()
 	stream.SetReadDeadline(time.Now().Add(headerTimeout))
 	destination, udp, err := proxy.ReadRequest(stream)
@@ -62,7 +62,7 @@ func (o *outbound) handle(stream net.Conn) {
 		conn.Close()
 		return
 	}
-	proxy.Relay(conn, stream)
+	proxy.Relay(conn, stream, overhead)
 }
 
 // resultCode tells the client why reaching the destination failed, so it can

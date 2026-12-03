@@ -78,7 +78,7 @@ func replayRelay(t *testing.T, p *pool, origin string) (net.Conn, *replayStream)
 	if err != nil {
 		t.Fatal(err)
 	}
-	go proxy.Relay(local, stream)
+	go proxy.Relay(local, stream, DRSOverhead(stream))
 	return app, stream
 }
 

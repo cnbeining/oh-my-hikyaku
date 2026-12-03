@@ -79,6 +79,23 @@ func (t *ServerTransport) Pin() string      { return t.pin }
 func (t *ServerTransport) CertPath() string { return t.certPath }
 func (t *ServerTransport) UsesTLS() bool    { return t.tlsConfig != nil }
 
+// DRSOverhead returns the outer framing cost in the carrier's write direction.
+func (c *Conn) DRSOverhead() int {
+	const tlsOverhead = 5 + 1 + 16
+	switch outer := c.Conn.(type) {
+	case *wsConn:
+		// Even plaintext loopback WS has TLS on the far side of the terminator.
+		if outer.client {
+			return tlsOverhead + 8
+		}
+		return tlsOverhead + 4
+	case *carrierTLS:
+		return tlsOverhead
+	default:
+		return 0
+	}
+}
+
 func transportMode(mode string) (string, error) {
 	switch mode {
 	case "", TransportRaw:
@@ -146,7 +163,7 @@ func CertSPKIPin(cert *x509.Certificate) string {
 }
 
 func carrierTLSConfig(mode string) *tls.Config {
-	config := &tls.Config{MinVersion: tls.VersionTLS13}
+	config := &tls.Config{MinVersion: tls.VersionTLS13, DynamicRecordSizingDisabled: true}
 	if mode == TransportWS {
 		config.NextProtos = []string{"http/1.1"}
 	}

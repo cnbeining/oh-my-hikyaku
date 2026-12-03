@@ -313,7 +313,7 @@ func (t *Tunnel) connect(ctx context.Context, writer io.Writer, request *socks5.
 	}
 	// go-socks5 parsed the request through request.Reader, which may already hold
 	// bytes the client sent right behind it.
-	proxy.Relay(&bufferedConn{Conn: conn, reader: request.Reader}, stream)
+	proxy.Relay(&bufferedConn{Conn: conn, reader: request.Reader}, stream, client.DRSOverhead(stream))
 	return nil
 }
 
