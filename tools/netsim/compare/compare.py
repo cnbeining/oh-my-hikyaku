@@ -23,6 +23,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import re
 import secrets
 import signal
 import statistics
@@ -83,6 +84,7 @@ BULK_LIMIT_S = 20
 QUICK_BULK_LIMIT_S = 6
 PARALLEL_MAX_MBPS = 100
 START_OFFSET_S = 3
+CARRIER_NAME = "hikyaku.netsim"
 # Linux congestion control names and TUIC's equivalents.
 TUIC_CONGESTION = {"bbr": "bbr", "cubic": "cubic", "reno": "new_reno"}
 ENV = {k: v for k, v in os.environ.items() if "proxy" not in k.lower()}
@@ -208,21 +210,34 @@ def after_idle(run, socks, result):
     result["after_idle_s"] = round(total, 3) if ok else None
 
 
-def certs():
-    ca, leaf = os.path.join(opts.certs, "ca.pem"), os.path.join(opts.certs, "leaf.pem")
-    if os.path.exists(ca) and os.path.exists(leaf):
-        return
-    os.makedirs(opts.certs, exist_ok=True)
+def certs(carrier):
     d = opts.certs
-    run = lambda *a: subprocess.run(a, check=True, capture_output=True, cwd=d)
-    run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem",
-        "-days", "30", "-subj", "/CN=hikyaku netsim CA")
-    run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", "leaf.key", "-out", "leaf.csr",
-        "-subj", "/CN=localhost")
-    with open(os.path.join(d, "leaf.ext"), "w") as f:
-        f.write("subjectAltName=DNS:localhost,IP:127.0.0.1\n")
-    run("openssl", "x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
-        "-out", "leaf.pem", "-days", "30", "-extfile", "leaf.ext")
+    os.makedirs(d, exist_ok=True)
+
+    def run(*args):
+        try:
+            subprocess.run(args, check=True, capture_output=True, text=True, cwd=d)
+        except subprocess.CalledProcessError as e:
+            raise RuntimeError(e.stderr.strip()) from e
+
+    new_ca = not os.path.exists(os.path.join(d, "ca.pem"))
+    if new_ca:
+        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem",
+            "-days", "30", "-subj", "/CN=hikyaku netsim CA")
+
+    def leaf(stem, name, san):
+        if not new_ca and all(os.path.exists(os.path.join(d, stem + ext)) for ext in (".pem", ".key")):
+            return
+        run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-keyout", stem + ".key", "-out", stem + ".csr",
+            "-subj", f"/CN={name}")
+        with open(os.path.join(d, stem + ".ext"), "w") as f:
+            f.write(f"subjectAltName={san}\n")
+        run("openssl", "x509", "-req", "-in", stem + ".csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+            "-out", stem + ".pem", "-days", "30", "-extfile", stem + ".ext")
+
+    leaf("leaf", "localhost", "DNS:localhost,IP:127.0.0.1")
+    if carrier or (new_ca and os.path.exists(os.path.join(d, "carrier.pem"))):
+        leaf("carrier", CARRIER_NAME, f"DNS:{CARRIER_NAME}")
 
 
 # Each system: start its server (hk-server) and wait until it listens, then return a
@@ -230,11 +245,19 @@ def certs():
 # congestion control the system's server-to-client traffic uses.
 def hikyaku(run, cc):
     psk = secrets.token_urlsafe(24)
-    spawn(run, [os.path.join(opts.hikyaku, "hikyaku-server"), "-listen", f"{run.server}:8445", "-psk", psk],
-          "hikyaku-server", "server")
+    directory, transport = opts.hikyaku_variants.get(run.system, (opts.hikyaku, "raw"))
+    address = f"{run.server}:8445"
+    server = [os.path.join(directory, "hikyaku-server"), "-listen", address, "-psk", psk]
+    client = [os.path.join(directory, "hikyaku-client"), "-listen", "127.0.0.1:1080", "-server",
+              address, "-psk", psk, "-carriers", "4"]
+    # Older raw-only binaries do not have a -transport flag.
+    if transport != "raw":
+        server += ["-transport", transport, "-tls-cert", os.path.join(opts.certs, "carrier.pem"),
+                   "-tls-key", os.path.join(opts.certs, "carrier.key")]
+        client += ["-transport", transport, "-tls-ca", os.path.join(opts.certs, "ca.pem"),
+                   "-tls-sni", CARRIER_NAME, "-tls-verify-name", CARRIER_NAME]
+    spawn(run, server, "hikyaku-server", "server")
     wait_listening(run, "tcp", 8445)
-    client = [os.path.join(opts.hikyaku, "hikyaku-client"), "-listen", "127.0.0.1:1080", "-server",
-              f"{run.server}:8445", "-psk", psk, "-carriers", "4"]
     return lambda: spawn(run, client, "hikyaku-client", "client"), "127.0.0.1:1080", cc[0]
 
 
@@ -344,7 +367,7 @@ def measure(run, start_client, socks, size):
     return result
 
 
-def execute(run, netsim_args, size):
+def execute(run, setup, netsim_args, size):
     try:
         spawn(run, [opts.netsim, "-id", str(run.instance), *netsim_args], "netsim")
         wait_for(run, "netsim", "ready", 10)
@@ -361,7 +384,7 @@ def execute(run, netsim_args, size):
         spawn(run, ["python3", os.path.join(HERE, "origin.py"), os.path.join(opts.certs, "leaf.pem"),
                     os.path.join(opts.certs, "leaf.key")], "origin", "server")
         wait_for(run, "origin", "origin ready", 10)
-        start_client, socks, congestion = SYSTEMS[run.system](run, congestion_control(run))
+        start_client, socks, congestion = setup(run, congestion_control(run))
         # Seeded outages and spikes count from netsim's start, so every system starts
         # measuring at the same point in that pattern.
         wait = ready_at + START_OFFSET_S - time.time()
@@ -372,7 +395,7 @@ def execute(run, netsim_args, size):
                 f"past the {START_OFFSET_S}s start offset")
         result = measure(run, start_client, socks, size)
         result["congestion_control"] = congestion
-        if run.system == "hikyaku":
+        if setup is hikyaku:
             with open(run.path("hikyaku-client.log")) as f:
                 log = f.read()
             result["carrier_events"] = {k: log.count(v) for k, v in CARRIER_EVENTS.items()}
@@ -425,17 +448,39 @@ def table(results):
     return "\n".join(lines)
 
 
+def hikyaku_variants(ap, specs):
+    variants = {}
+    for spec in specs:
+        match = re.fullmatch(r"([A-Za-z0-9_-]+)=([^:]+)(?::(raw|tls|ws))?", spec)
+        if not match:
+            ap.error(f"invalid --hikyaku-variant {spec!r}; expected NAME=DIR[:raw|tls|ws]")
+        name, directory, transport = match.groups()
+        system = "hikyaku-" + name
+        if system in variants:
+            ap.error(f"duplicate hikyaku variant {name!r}")
+        directory = os.path.abspath(directory)
+        for binary in ("hikyaku-server", "hikyaku-client"):
+            path = os.path.join(directory, binary)
+            if not os.path.isfile(path) or not os.access(path, os.X_OK):
+                ap.error(f"hikyaku variant {name!r} requires an executable at {path!r}")
+        variants[system] = (directory, transport or "raw")
+    return variants
+
+
 def main():
     global opts
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--netsim", default="/usr/local/bin/netsim")
     ap.add_argument("--hikyaku", default="/usr/local/bin", help="directory with hikyaku-server and hikyaku-client")
+    ap.add_argument("--hikyaku-variant", action="append", default=[], metavar="NAME=DIR[:TRANSPORT]",
+                    help="add a hikyaku-NAME system (transport: raw [default], tls, ws); repeatable")
     ap.add_argument("--tuic", default="/usr/local/bin", help="directory with tuic-server and tuic-client")
     ap.add_argument("--satmux", default="/opt/satmux/satmux.py")
     ap.add_argument("--certs", default="/tmp/netsim-certs")
     ap.add_argument("--out", default="/tmp/netsim-out")
     ap.add_argument("--profiles", default=",".join(PROFILES))
-    ap.add_argument("--systems", default=",".join(SYSTEMS))
+    ap.add_argument("--systems", default=",".join(SYSTEMS),
+                    help="comma-separated built-in systems (empty for variants only)")
     ap.add_argument("--sequential", action="store_true", help="run one system and profile at a time")
     ap.add_argument("--quick", action="store_true", help="fewer samples, about 15 s per GEO run, for prototyping")
     ap.add_argument("--server-sysctl", action="append", default=[], metavar="KEY=VALUE",
@@ -449,14 +494,23 @@ def main():
     ap.add_argument("--jobs", type=int, default=0, help="at most this many runs at once on paths capped at "
                     f"{PARALLEL_MAX_MBPS} Mbit/s or less (0: no limit)")
     opts = ap.parse_args()
+    opts.hikyaku_variants = hikyaku_variants(ap, opts.hikyaku_variant)
+    profiles = opts.profiles.split(",")
+    systems = opts.systems.split(",") if opts.systems else []
+    for system in systems:
+        if system not in SYSTEMS:
+            ap.error(f"unknown system {system!r}; add hikyaku variants with --hikyaku-variant")
+    setups = {**SYSTEMS, **dict.fromkeys(opts.hikyaku_variants, hikyaku)}
+    systems.extend(opts.hikyaku_variants)
+    if not systems:
+        ap.error("select at least one system or hikyaku variant")
+    if len(profiles) * len(systems) * opts.repeat > 255:
+        sys.exit("too many runs: netsim has 255 instances")
     os.makedirs(opts.out, exist_ok=True)
-    certs()
+    certs(any(transport != "raw" for _, transport in opts.hikyaku_variants.values()))
     seed = opts.seed if opts.seed is not None else secrets.randbelow(2**32)
 
     plans = []  # (run, label, netsim arguments, download size, capped)
-    profiles, systems = opts.profiles.split(","), opts.systems.split(",")
-    if len(profiles) * len(systems) * opts.repeat > 255:
-        sys.exit("too many runs: netsim has 255 instances")
     for repeat in range(opts.repeat):
         for position, name in enumerate(profiles):
             label, netsim_args = PROFILES[name]
@@ -471,7 +525,7 @@ def main():
 
     def go(plan):
         run, label, netsim_args, size, _ = plan
-        result = execute(run, netsim_args, size)
+        result = execute(run, setups[run.system], netsim_args, size)
         measured[(label, run.system, run.repeat)] = result
         again = f" (repeat {run.repeat + 1})" if opts.repeat > 1 else ""
         say(f"== {label}: {run.system}{again}: {result}")
