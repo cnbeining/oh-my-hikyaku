@@ -24,7 +24,7 @@ func TestConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Listen != "127.0.0.1:1080" || cfg.Carriers != client.DefaultCarriers() || cfg.WS.Path != proxy.DefaultWSPath || transport.Mode() != "raw" {
+	if cfg.Listen != "127.0.0.1:1080" || cfg.Carriers != client.DefaultCarriers() || cfg.WS.Path != proxy.DefaultWSPath || !cfg.WS.EarlyData || transport.Mode() != "raw" {
 		t.Fatal("unexpected client defaults")
 	}
 }
@@ -45,18 +45,21 @@ listen: localhost:1000
 carriers: 8
 transport: ws
 tls: {server_name: file.example, insecure: true}
-ws: {path: /file, host: file.example}
+ws: {path: /file, host: file.example, early_data: false}
 `)
 	args := []string{"-config", path, "-psk", "cli-key", "-tls-sni", "cli.example", "-tls-insecure=false", "-carriers", "4", "-ws-path", "/cli"}
 	cfg, transport, err := loadClientConfig(args)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Server != "localhost:443" || cfg.Listen != "localhost:1000" || cfg.WS.Host != "file.example" || transport.Mode() != "ws" {
+	if cfg.Server != "localhost:443" || cfg.Listen != "localhost:1000" || cfg.WS.Host != "file.example" || cfg.WS.EarlyData || transport.Mode() != "ws" {
 		t.Fatal("YAML settings not applied")
 	}
 	if cfg.PSK != "cli-key" || transport.ServerName() != "cli.example" || transport.Insecure() || cfg.Carriers != 4 || cfg.WS.Path != "/cli" {
 		t.Fatal("explicit flags did not override YAML")
+	}
+	if cfg, _, err := loadClientConfig(append(args, "-ws-early-data=true")); err != nil || !cfg.WS.EarlyData {
+		t.Fatalf("flag did not override YAML: early_data=%t, err=%v", cfg.WS.EarlyData, err)
 	}
 	if err := os.WriteFile(path, []byte("server: next.example:444\ntransport: ws\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -129,6 +132,7 @@ func TestConfigIncompatibleTransportFlags(t *testing.T) {
 		{nil, "-tls-insecure=false"},
 		{nil, "-ws-path=" + proxy.DefaultWSPath},
 		{nil, "-ws-host="},
+		{nil, "-ws-early-data=false"},
 		{[]string{"-config", path}, "-ws-path=/custom"},
 		{[]string{"-config", path, "-transport=raw"}, "-tls-sni=example.com"},
 	} {

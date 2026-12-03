@@ -14,7 +14,12 @@ import (
 	"strings"
 )
 
-const wsHeaderLimit = 16 << 10
+const (
+	wsHeaderLimit = 16 << 10
+	wsEarlyMarker = "hikyaku-ef"
+	wsEarlyCap    = 4096
+	wsEarlyRawCap = wsEarlyCap / 4 * 3
+)
 
 // Switching the source underneath bufio retains any frames read with the headers.
 type wsHeaderSource struct{ io.Reader }
@@ -60,29 +65,52 @@ func validateWSHost(host string) error {
 }
 
 func clientWSUpgrade(conn net.Conn, path, host string) (net.Conn, error) {
+	key, err := writeWSRequest(conn, path, host, nil)
+	if err != nil {
+		return nil, err
+	}
+	r, _, err := readWSResponse(conn, key, false)
+	if err != nil {
+		return nil, err
+	}
+	return &wsConn{Conn: conn, r: r, client: true}, nil
+}
+
+func writeWSRequest(conn net.Conn, path, host string, early []byte) (string, error) {
 	var nonce [16]byte
 	rand.Read(nonce[:])
 	key := base64.StdEncoding.EncodeToString(nonce[:])
-	req := "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	req := "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n"
+	if len(early) != 0 {
+		req += "Sec-WebSocket-Protocol: " + wsEarlyMarker + ", " + base64.RawURLEncoding.EncodeToString(early) + "\r\n"
+	}
+	req += "\r\n"
 	if len(req) > wsHeaderLimit {
-		return nil, errors.New("WebSocket request headers too large")
+		return "", errors.New("WebSocket request headers too large")
 	}
-	if _, err := io.WriteString(conn, req); err != nil {
-		return nil, err
+	n, err := io.WriteString(conn, req)
+	if n != len(req) && err == nil {
+		err = io.ErrShortWrite
 	}
+	return key, err
+}
+
+func readWSResponse(conn net.Conn, key string, offered bool) (*bufio.Reader, bool, error) {
 	r, src := wsHeaderReader(conn)
 	resp, err := http.ReadResponse(r, nil)
 	if err != nil {
-		return nil, fmt.Errorf("read WebSocket response: %w", err)
+		return nil, false, fmt.Errorf("read WebSocket response: %w", err)
 	}
 	if resp.Proto != "HTTP/1.1" || resp.StatusCode != http.StatusSwitchingProtocols || !wsUpgrading(resp.Header) || wsSingleHeader(resp.Header, "Sec-WebSocket-Accept") != wsAccept(key) {
-		return nil, fmt.Errorf("invalid WebSocket upgrade response: %s", resp.Status)
+		return nil, false, fmt.Errorf("invalid WebSocket upgrade response: %s", resp.Status)
 	}
-	if len(resp.Header.Values("Sec-WebSocket-Extensions")) != 0 || len(resp.Header.Values("Sec-WebSocket-Protocol")) != 0 {
-		return nil, errors.New("unsolicited WebSocket extension or subprotocol")
+	protocols := resp.Header.Values("Sec-WebSocket-Protocol")
+	accepted := offered && len(protocols) == 1 && protocols[0] == wsEarlyMarker
+	if len(resp.Header.Values("Sec-WebSocket-Extensions")) != 0 || len(protocols) != 0 && !accepted {
+		return nil, false, errors.New("unsolicited WebSocket extension or subprotocol")
 	}
 	src.Reader = conn
-	return &wsConn{Conn: conn, r: r, client: true}, nil
+	return r, accepted, nil
 }
 
 func serverWSUpgrade(conn net.Conn, path string) (net.Conn, error) {
@@ -102,11 +130,42 @@ func serverWSUpgrade(conn net.Conn, path string) (net.Conn, error) {
 	if wsSingleHeader(req.Header, "Sec-WebSocket-Version") != "13" {
 		return nil, wsReject(conn, http.StatusUpgradeRequired)
 	}
-	if _, err := io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+wsAccept(key)+"\r\n\r\n"); err != nil {
+	prefix, err := wsEarlyPrefix(req.Header)
+	if err != nil {
+		return nil, wsReject(conn, http.StatusBadRequest)
+	}
+	selected := ""
+	if len(prefix) != 0 {
+		selected = "Sec-WebSocket-Protocol: " + wsEarlyMarker + "\r\n"
+	}
+	if _, err := io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+wsAccept(key)+"\r\n"+selected+"\r\n"); err != nil {
 		return nil, err
 	}
 	src.Reader = conn
-	return &wsConn{Conn: conn, r: r}, nil
+	return &wsConn{Conn: conn, r: r, prefix: prefix}, nil
+}
+
+func wsEarlyPrefix(h http.Header) ([]byte, error) {
+	var markers, others int
+	var payload string
+	for _, line := range h.Values("Sec-WebSocket-Protocol") {
+		for token := range strings.SplitSeq(line, ",") {
+			token = strings.Trim(token, " \t")
+			if token == wsEarlyMarker {
+				markers++
+			} else {
+				others++
+				payload = token
+			}
+		}
+	}
+	if markers == 0 {
+		return nil, nil
+	}
+	if markers != 1 || others != 1 || len(payload) == 0 || len(payload) > wsEarlyCap || strings.ContainsAny(payload, "\r\n") {
+		return nil, errors.New("invalid WebSocket first-flight offer")
+	}
+	return base64.RawURLEncoding.Strict().DecodeString(payload)
 }
 
 func wsReject(conn net.Conn, code int) error {

@@ -110,7 +110,7 @@ func TestTransportRoundTrips(t *testing.T) {
 	for _, mode := range []string{TransportRaw, TransportTLS, TransportWS} {
 		t.Run(mode, func(t *testing.T) {
 			scfg := ServerTransportConfig{Mode: mode, ListenAddr: transportAddr}
-			ccfg := ClientTransportConfig{Mode: mode, ServerAddr: transportAddr}
+			ccfg := ClientTransportConfig{Mode: mode, ServerAddr: transportAddr, DisableWSEarlyData: true}
 			if mode != TransportRaw {
 				scfg.AutoCert, scfg.AutoCertPath = true, filepath.Join(t.TempDir(), "cert.pem")
 			}
@@ -497,7 +497,7 @@ func TestTransportWrapInterruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mode := range []string{TransportTLS, TransportWS} {
-		ccfg := ClientTransportConfig{Mode: mode, ServerAddr: transportAddr, Insecure: true}
+		ccfg := ClientTransportConfig{Mode: mode, ServerAddr: transportAddr, Insecure: true, DisableWSEarlyData: true}
 		serverCfg := scfg
 		if mode == TransportWS {
 			serverCfg = ServerTransportConfig{Mode: mode, ListenAddr: transportAddr}
@@ -537,7 +537,7 @@ func TestTransportWrapPreservesCallerDeadline(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			scfg.Mode = mode
 			server := transportServer(t, scfg)
-			client := transportClient(t, ClientTransportConfig{Mode: mode, ServerAddr: transportAddr, Pin: server.Pin()})
+			client := transportClient(t, ClientTransportConfig{Mode: mode, ServerAddr: transportAddr, Pin: server.Pin(), DisableWSEarlyData: true})
 			c, s := transportTCP(t)
 			deadline := time.Now().Add(500 * time.Millisecond)
 			for _, raw := range []net.Conn{c, s} {

@@ -36,8 +36,9 @@ type ClientTLSConfig struct {
 }
 
 type ClientWSConfig struct {
-	Path string `yaml:"path"`
-	Host string `yaml:"host"`
+	Path      string `yaml:"path"`
+	Host      string `yaml:"host"`
+	EarlyData bool   `yaml:"early_data"`
 }
 
 func clientFlags(cfg *ClientConfig) *flag.FlagSet {
@@ -55,6 +56,7 @@ func clientFlags(cfg *ClientConfig) *flag.FlagSet {
 	fs.BoolVar(&cfg.TLS.Insecure, "tls-insecure", false, "disable outer TLS certificate verification")
 	fs.StringVar(&cfg.WS.Path, "ws-path", proxy.DefaultWSPath, "WebSocket request path")
 	fs.StringVar(&cfg.WS.Host, "ws-host", "", "WebSocket Host header override")
+	fs.BoolVar(&cfg.WS.EarlyData, "ws-early-data", true, "send the first flight in the WebSocket upgrade")
 	return fs
 }
 
@@ -152,6 +154,6 @@ func (cfg ClientConfig) clientTransport() (*proxy.ClientTransport, error) {
 		Mode: cfg.Transport, ServerAddr: cfg.Server,
 		ServerName: cfg.TLS.ServerName, VerifyName: cfg.TLS.VerifyName,
 		CAFile: cfg.TLS.CA, Pin: cfg.TLS.Pin, Insecure: cfg.TLS.Insecure,
-		WSPath: cfg.WS.Path, WSHost: cfg.WS.Host,
+		WSPath: cfg.WS.Path, WSHost: cfg.WS.Host, DisableWSEarlyData: !cfg.WS.EarlyData,
 	})
 }

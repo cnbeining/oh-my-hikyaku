@@ -33,15 +33,16 @@ const (
 )
 
 type ClientTransportConfig struct {
-	Mode       string
-	ServerAddr string // dial host:port; supplies the default verification name and HTTP Host
-	ServerName string // wire SNI, independent of certificate verification
-	VerifyName string
-	CAFile     string
-	Pin        string // sha256/<base64 leaf SPKI digest>, instead of PKI verification
-	Insecure   bool
-	WSPath     string
-	WSHost     string
+	Mode               string
+	ServerAddr         string // dial host:port; supplies the default verification name and HTTP Host
+	ServerName         string // wire SNI, independent of certificate verification
+	VerifyName         string
+	CAFile             string
+	Pin                string // sha256/<base64 leaf SPKI digest>, instead of PKI verification
+	Insecure           bool
+	WSPath             string
+	WSHost             string
+	DisableWSEarlyData bool
 }
 
 type ServerTransportConfig struct {
@@ -57,6 +58,7 @@ type ServerTransportConfig struct {
 type ClientTransport struct {
 	mode, path, host string
 	insecure         bool
+	wsEarly          bool
 	tlsConfig        *tls.Config
 }
 
@@ -158,7 +160,7 @@ func NewClientTransport(cfg ClientTransportConfig) (*ClientTransport, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &ClientTransport{mode: mode, insecure: cfg.Insecure}
+	t := &ClientTransport{mode: mode, insecure: cfg.Insecure, wsEarly: !cfg.DisableWSEarlyData}
 	if mode == TransportRaw {
 		if cfg.ServerName != "" || cfg.Insecure || cfg.Pin != "" || cfg.CAFile != "" || cfg.VerifyName != "" {
 			return nil, errors.New("TLS settings require a TLS or WebSocket carrier")
@@ -495,14 +497,44 @@ func carrierHandshake(ctx context.Context, tc *tls.Conn, raw net.Conn) (net.Conn
 }
 
 func (t *ClientTransport) Wrap(ctx context.Context, raw net.Conn) (net.Conn, error) {
+	return t.WrapDial(ctx, raw, nil)
+}
+
+// WrapDial reports TLS duration and the time of a validated 101 (zero if absent).
+// With a pending upgrade it reports from Read or Close; the callback may run asynchronously.
+func (t *ClientTransport) WrapDial(ctx context.Context, raw net.Conn, report func(time.Duration, time.Time, bool)) (net.Conn, error) {
 	if t.mode == TransportRaw {
+		if report != nil {
+			report(0, time.Time{}, false)
+		}
 		return raw, nil
 	}
+	start := time.Now()
 	conn, err := carrierHandshake(ctx, tls.Client(raw, t.tlsConfig.Clone()), raw)
+	tlsElapsed := time.Since(start)
 	if err != nil || t.mode != TransportWS {
+		if report != nil {
+			report(tlsElapsed, time.Time{}, false)
+		}
 		return conn, err
 	}
-	return upgradeContext(ctx, raw, func() (net.Conn, error) { return clientWSUpgrade(conn, t.path, t.host) })
+	if t.wsEarly {
+		deadline, _ := ctx.Deadline()
+		u := &wsClientFlight{state: wsUpgradePending, path: t.path, host: t.host, deadline: deadline}
+		if report != nil {
+			u.report = func(at time.Time, accepted bool) { report(tlsElapsed, at, accepted) }
+		}
+		return &wsConn{Conn: conn, client: true, flight: u}, nil
+	}
+	conn, err = upgradeContext(ctx, raw, func() (net.Conn, error) { return clientWSUpgrade(conn, t.path, t.host) })
+	if report != nil {
+		var at time.Time
+		if err == nil {
+			at = time.Now()
+		}
+		report(tlsElapsed, at, false)
+	}
+	return conn, err
 }
 
 func (t *ServerTransport) Wrap(ctx context.Context, raw net.Conn) (net.Conn, error) {

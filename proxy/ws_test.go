@@ -3,7 +3,9 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -48,6 +50,12 @@ func wireWSStart(t *testing.T, raw, peer net.Conn, client bool) <-chan wireWSRes
 
 func wireWSReply(t *testing.T, peer net.Conn) string {
 	t.Helper()
+	_, reply := wireWSOffer(t, peer)
+	return reply
+}
+
+func wireWSOffer(t *testing.T, peer net.Conn) (*http.Request, string) {
+	t.Helper()
 	req, err := http.ReadRequest(bufio.NewReader(peer))
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +71,7 @@ func wireWSReply(t *testing.T, peer net.Conn) string {
 		t.Fatalf("invalid client key: %q", key)
 	}
 	digest := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-	return "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, UpGrAdE\r\nUpgrade: WebSocket\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(digest[:]) + "\r\n\r\n"
+	return req, "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, UpGrAdE\r\nUpgrade: WebSocket\r\nSec-WebSocket-Accept: " + base64.StdEncoding.EncodeToString(digest[:]) + "\r\n\r\n"
 }
 
 func wireWSSend(t *testing.T, c net.Conn, b []byte) {
@@ -136,6 +144,179 @@ func TestWireWSClientRejections(t *testing.T) {
 				t.Fatal("upgrade succeeded")
 			}
 		})
+	}
+}
+
+func TestWireWSMalformedEarlyOffers(t *testing.T) {
+	for _, offer := range []string{"hikyaku-ef", "hikyaku-ef, hikyaku-ef", "hikyaku-ef,", "hikyaku-ef, YQ, Yg", "hikyaku-ef, YQ==", "hikyaku-ef, YR", "hikyaku-ef, Y Q", "hikyaku-ef, " + strings.Repeat("A", wsEarlyCap+1)} {
+		raw, peer := tcpPair(t)
+		done := wireWSStart(t, raw, peer, false)
+		wireWSSend(t, peer, []byte(wsTestHeader(wireWSRequest, offer)))
+		resp, err := http.ReadResponse(bufio.NewReader(peer), nil)
+		if err != nil || resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("malformed offer (length %d): %v, %v", len(offer), resp, err)
+		}
+		if result := <-done; result.err == nil {
+			t.Fatal("malformed offer succeeded")
+		}
+	}
+}
+
+func wsTestHeader(head, protocols string) string {
+	return strings.TrimSuffix(head, "\r\n") + "Sec-WebSocket-Protocol: " + protocols + "\r\n\r\n"
+}
+
+func TestWireWSEarlyResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol string
+		offered, ok    bool
+	}{
+		{"not offered", wsEarlyMarker, false, false},
+		{"accepted", wsEarlyMarker, true, true},
+		{"echoed payload", "YQ", true, false},
+		{"two tokens", wsEarlyMarker + ", YQ", true, false},
+		{"two lines", wsEarlyMarker + "\r\nSec-WebSocket-Protocol: " + wsEarlyMarker, true, false},
+		{"wrong case", "HIKYAKU-EF", true, false},
+		{"empty", "", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, peer := transportTCP(t)
+			key := "dGhlIHNhbXBsZSBub25jZQ=="
+			reply := "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: " + wsAccept(key) + "\r\n\r\n"
+			wireWSSend(t, peer, []byte(wsTestHeader(reply, tc.protocol)))
+			if _, accepted, err := readWSResponse(raw, key, tc.offered); (err == nil) != tc.ok || accepted != tc.ok {
+				t.Fatalf("accepted=%t err=%v", accepted, err)
+			}
+		})
+	}
+}
+
+func TestWireWSEarlyFlight(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		size     int
+		accepted bool
+	}{
+		{"at cap", wsEarlyRawCap, true},
+		{"over cap", wsEarlyRawCap + 23, true},
+		{"old server", wsEarlyRawCap + 23, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, peer := transportTCP(t)
+			c := &wsConn{Conn: raw, client: true, flight: &wsClientFlight{state: wsUpgradePending, path: "/stream", host: "carrier.test"}}
+			p := append(bytes.Repeat([]byte{0, 0xfe, 0xff}, wsEarlyRawCap/3), bytes.Repeat([]byte{9}, tc.size-wsEarlyRawCap)...)
+			wireWSSend(t, c, p)
+			req, reply := wireWSOffer(t, peer)
+			token := base64.RawURLEncoding.EncodeToString(p[:wsEarlyRawCap])
+			if got := req.Header.Get("Sec-WebSocket-Protocol"); len(token) != wsEarlyCap || got != wsEarlyMarker+", "+token {
+				t.Fatalf("unexpected encoded offer (length %d)", len(got))
+			}
+			wireWSSend(t, c, []byte("late"))
+			if err := peer.SetReadDeadline(time.Now().Add(10 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := peer.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("client sent bytes before 101: n=%d err=%v", n, err)
+			}
+			if err := peer.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.accepted {
+				reply = wsTestHeader(reply, wsEarlyMarker)
+				p = p[wsEarlyRawCap:]
+			}
+			wireWSSend(t, peer, append([]byte(reply), wireWSShort(0x82, false, "ack")...))
+			if got := string(wireWSRead(t, c, 3)); got != "ack" {
+				t.Fatalf("read %q, want ack", got)
+			}
+			s := &wsConn{Conn: peer, r: bufio.NewReader(peer)}
+			want := append(p, "late"...)
+			if got := wireWSRead(t, s, len(want)); !bytes.Equal(got, want) {
+				t.Fatalf("bad framed remainder: got %d bytes, want %d", len(got), len(want))
+			}
+		})
+	}
+}
+
+func TestWireWSHandshakeBeforeClientReads101(t *testing.T) {
+	raw, peer := transportTCP(t)
+	c := &wsConn{Conn: raw, client: true, flight: &wsClientFlight{state: wsUpgradePending, path: "/stream", host: "carrier.test"}}
+	psk := newPSK()
+	client, err := ClientHandshake(c, psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireWSSend(t, client, []byte("early"))
+	// The server can produce both 101 and the authenticated ack without the
+	// client reading 101 or being able to send any frames.
+	s, err := serverWSUpgrade(peer, "/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := ServerHandshake(s, psk, NewReplayFilter())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(wireWSRead(t, server, 5)); got != "early" {
+		t.Fatalf("read %q, want early", got)
+	}
+	transportMessage(t, client, server, "response")
+	if !client.Acked() {
+		t.Fatal("server acknowledgement not authenticated")
+	}
+}
+
+func TestWireWSLazyUpgradeDeadline(t *testing.T) {
+	raw, peer := transportTCP(t)
+	pem, err := newIdentityPEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.X509KeyPair(pem, pem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := tls.Server(peer, &tls.Config{Certificates: []tls.Certificate{cert}})
+	done := make(chan error, 1)
+	go func() {
+		_, err := http.ReadRequest(bufio.NewReader(server))
+		done <- err // Intentionally withhold 101.
+	}()
+	transport := transportClient(t, ClientTransportConfig{Mode: TransportWS, ServerAddr: transportAddr, Insecure: true})
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	c, err := transport.Wrap(ctx, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel() // The pool releases its dial context before the first Read.
+	wireWSSend(t, c, []byte("hello"))
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Read: %v, want upgrade deadline", err)
+	}
+	if _, err := c.Write([]byte("late")); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Write: %v, want sticky upgrade deadline", err)
+	}
+}
+
+func TestWireWSEarlySplitOffer(t *testing.T) {
+	raw, peer := tcpPair(t)
+	done := wireWSStart(t, raw, peer, false)
+	header := wsTestHeader(wireWSRequest, "hikyaku-ef\r\nSec-WebSocket-Protocol: YQ")
+	wireWSSend(t, peer, append([]byte(header), wireWSShort(0x82, true, "b")...))
+	resp, err := http.ReadResponse(bufio.NewReader(peer), nil)
+	if err != nil || resp.StatusCode != 101 || resp.Header.Get("Sec-WebSocket-Protocol") != wsEarlyMarker {
+		t.Fatalf("unexpected response: %v, %v", resp, err)
+	}
+	result := <-done
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	if got := string(wireWSRead(t, result.conn, 2)); got != "ab" {
+		t.Fatalf("read %q, want ab", got)
 	}
 }
 

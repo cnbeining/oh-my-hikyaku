@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -87,14 +88,47 @@ func (s wsControlState) String() string {
 	}
 }
 
+type wsUpgradeState uint8
+
+const (
+	wsUpgradeOpen wsUpgradeState = iota
+	wsUpgradePending
+	wsUpgradeSent
+	wsUpgradeFailed
+	wsEarlyHold = 10 * time.Millisecond
+)
+
+// The upgrade state and buffered writes belong to writeMu.
+type wsClientFlight struct {
+	state      wsUpgradeState
+	path, host string
+	deadline   time.Time
+	timer      *time.Timer
+	once       sync.Once
+	reportOnce sync.Once
+	report     func(time.Time, bool)
+	err        error
+	key        string
+	early      []byte
+	headerLen  int
+}
+
+func (u *wsClientFlight) reportResult(received time.Time, accepted bool) {
+	if u.report != nil {
+		u.reportOnce.Do(func() { u.report(received, accepted) })
+	}
+}
+
 var errWSPeerClose = errors.New("WebSocket peer sent Close")
 
 type wsConn struct {
 	net.Conn
 	client bool
+	flight *wsClientFlight
 
 	readMu     sync.Mutex
 	r          *bufio.Reader
+	prefix     []byte
 	message    wsMessageState
 	remaining  uint64
 	mask       [4]byte
@@ -133,6 +167,20 @@ func (c *wsConn) lifecycleState() wsLifecycleState {
 }
 
 func (c *wsConn) Close() error {
+	// Close the socket first to unblock a concurrent upgrade write.
+	err := c.closeRaw()
+	if u := c.flight; u != nil {
+		c.writeMu.Lock()
+		if u.state == wsUpgradePending || u.state == wsUpgradeSent {
+			c.failUpgrade(net.ErrClosed)
+		}
+		c.writeMu.Unlock()
+		u.reportResult(time.Time{}, false)
+	}
+	return err
+}
+
+func (c *wsConn) closeRaw() error {
 	c.closeOnce.Do(func() {
 		c.transitionState(wsStateClosed)
 		c.closeErr = c.Conn.Close()
@@ -145,6 +193,20 @@ func (c *wsConn) Read(p []byte) (int, error) {
 	defer c.readMu.Unlock()
 	if c.readErr != nil || len(p) == 0 {
 		return 0, c.readErr
+	}
+	if u := c.flight; u != nil {
+		u.once.Do(func() { c.readErr = c.finishUpgrade() })
+		if c.readErr != nil {
+			return 0, c.readErr
+		}
+	}
+	if len(c.prefix) != 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		if len(c.prefix) == 0 {
+			c.prefix = nil
+		}
+		return n, nil
 	}
 	for c.remaining == 0 {
 		if err := c.nextFrame(); err != nil {
@@ -352,6 +414,13 @@ func wsMask(p []byte, key [4]byte, offset int) {
 func (c *wsConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.flushControlsAndUnlock()
+	if u := c.flight; u != nil && u.state != wsUpgradeOpen {
+		return c.bufferUpgrade(p)
+	}
+	return c.writeFrames(p)
+}
+
+func (c *wsConn) writeFrames(p []byte) (int, error) {
 	if c.writeErr != nil {
 		return 0, c.writeErr
 	}
@@ -368,6 +437,109 @@ func (c *wsConn) Write(p []byte) (int, error) {
 		p = p[n:]
 	}
 	return written, nil
+}
+
+func (c *wsConn) bufferUpgrade(p []byte) (int, error) {
+	u := c.flight
+	if u.err != nil || len(p) == 0 {
+		return 0, u.err
+	}
+	u.early = append(u.early, p...)
+	if u.state == wsUpgradePending {
+		if len(u.early) >= wsEarlyRawCap {
+			if err := c.sendUpgrade(); err != nil {
+				return 0, err
+			}
+		} else if u.timer == nil {
+			u.timer = time.AfterFunc(wsEarlyHold, func() {
+				c.writeMu.Lock()
+				defer c.writeMu.Unlock()
+				c.sendUpgrade() // failure wakes Read and is sticky
+			})
+		}
+	}
+	return len(p), nil
+}
+
+// sendUpgrade and failUpgrade require writeMu.
+func (c *wsConn) sendUpgrade() error {
+	u := c.flight
+	if u.state != wsUpgradePending {
+		return u.err
+	}
+	if u.timer != nil {
+		u.timer.Stop()
+	}
+	u.headerLen = min(len(u.early), wsEarlyRawCap)
+	var err error
+	u.key, err = writeWSRequest(c.Conn, u.path, u.host, u.early[:u.headerLen])
+	if err != nil {
+		return c.failUpgrade(err)
+	}
+	u.state = wsUpgradeSent
+	return nil
+}
+
+func (c *wsConn) failUpgrade(err error) error {
+	u := c.flight
+	if u.err != nil {
+		return u.err
+	}
+	if u.timer != nil {
+		u.timer.Stop()
+	}
+	u.state, u.err, u.early = wsUpgradeFailed, err, nil
+	c.transitionState(wsStateFailed)
+	c.closeRaw()
+	return err
+}
+
+func (c *wsConn) finishUpgrade() error {
+	u := c.flight
+	c.writeMu.Lock()
+	err := c.sendUpgrade()
+	c.writeMu.Unlock()
+	if err != nil {
+		u.reportResult(time.Time{}, false)
+		return err
+	}
+	accepted, err := c.receiveUpgrade()
+	if err == nil {
+		u.reportResult(time.Now(), accepted)
+	} else {
+		u.reportResult(time.Time{}, false)
+	}
+	c.writeMu.Lock()
+	defer c.flushControlsAndUnlock()
+	if err != nil {
+		return c.failUpgrade(err)
+	}
+	if u.err != nil {
+		return u.err
+	}
+	if accepted {
+		u.early = u.early[u.headerLen:]
+	}
+	if _, err := c.writeFrames(u.early); err != nil {
+		return c.failUpgrade(err)
+	}
+	u.early, u.state = nil, wsUpgradeOpen
+	return nil
+}
+
+func (c *wsConn) receiveUpgrade() (bool, error) {
+	u := c.flight
+	if !u.deadline.IsZero() {
+		if err := c.Conn.SetReadDeadline(u.deadline); err != nil {
+			return false, err
+		}
+	}
+	r, accepted, err := readWSResponse(c.Conn, u.key, u.headerLen != 0)
+	if err == nil && !u.deadline.IsZero() {
+		err = c.Conn.SetReadDeadline(time.Time{})
+	}
+	c.r = r
+	return accepted, err
 }
 
 // writeFrame holds the header and payload together so even a large client write
@@ -400,7 +572,7 @@ func (c *wsConn) writeFrame(op byte, p []byte) (int, error) {
 	if err != nil {
 		c.writeErr = err
 		c.transitionState(wsStateFailed)
-		c.Close() // another frame cannot follow an incomplete one
+		c.closeRaw() // another frame cannot follow an incomplete one
 	}
 	return max(0, n-header), err
 }

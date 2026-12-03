@@ -117,6 +117,7 @@ curl --socks5-hostname 127.0.0.1:11080 https://example.com
 | `-tls-insecure` | `false` | Disable outer TLS certificate verification |
 | `-ws-path` | `/ws/` | WebSocket request path |
 | `-ws-host` | empty | WebSocket Host header override; defaults to the server address |
+| `-ws-early-data` | `true` | Send the first Hikyaku bytes in the WebSocket upgrade request |
 
 ## TLS / WebSocket & YAML Configuration
 
@@ -161,7 +162,7 @@ tls:
 
 **Option B: WebSocket**
 
-Set `transport: ws` on both sides and, optionally, `ws: {path: /ws/}` on each. For direct TLS, configure the server's certificate/key or `auto_cert` and the client's trust as above. The client always connects using TLS. Alternatively, a TLS-terminating reverse proxy can forward WebSocket upgrades to a server with no TLS certificate configured and `listen: '127.0.0.1:8444'`; plaintext WebSocket is allowed only on loopback. The proxy must forward the configured path. The client may set `ws: {host: relay.example.net}` to override the HTTP Host header independently of TLS SNI.
+Set `transport: ws` on both sides and, optionally, `ws: {path: /ws/}` on each. For direct TLS, configure the server's certificate/key or `auto_cert` and the client's trust as above. The client always connects using TLS. Alternatively, a TLS-terminating reverse proxy can forward WebSocket upgrades to a server with no TLS certificate configured and `listen: '127.0.0.1:8444'`; plaintext WebSocket is allowed only on loopback. The proxy must forward the configured path. The client may set `ws: {host: relay.example.net}` to override the HTTP Host header independently of TLS SNI. By default the client sends the first Hikyaku bytes in the upgrade request to save a round trip. Disable this with `-ws-early-data=false` or `ws: {early_data: false}` if an intermediary rejects the offer. Older servers that ignore the offer work without changing this setting.
 
 On Unix, when started with `-config`, both programs reload on `SIGHUP` without stopping their listeners. The server applies validated settings to newly accepted carriers; existing carriers keep their old settings. The client validates a replacement carrier before switching, then drains old carriers so existing streams can finish. Failed reloads leave the active configuration unchanged. Changing server `listen` or `transport`, or client `listen`, `carriers`, or `transport`, requires a restart. Coordinate PSK and transport-related changes on both sides.
 
