@@ -35,7 +35,11 @@ The protocol does not try to hide that it is in use.
 
 ### Outer carrier transports
 
-The carrier may use `raw` TCP, TLS 1.3, or WebSocket over TLS 1.3. A TLS-terminating reverse proxy may also forward WebSocket to a loopback-only plaintext WebSocket server. The client and server must agree on the envelope (and WebSocket path). These envelopes do not change the Hikyaku v0 inner byte stream: `client_salt`, encrypted hello, AEAD chunks, control frames, and smux v2 frames remain byte-for-byte unchanged inside the transport. Outer TLS and WebSocket setup precedes the inner handshake.
+The carrier may use `raw` TCP, TLS 1.3, or WebSocket over TLS 1.3. A TLS-terminating reverse proxy may also forward WebSocket to a loopback-only plaintext WebSocket server. The client and server must agree on the envelope (and WebSocket path). These envelopes do not change the Hikyaku v0 inner byte stream: `client_salt`, encrypted hello, AEAD chunks, control frames, and smux v2 frames remain byte-for-byte unchanged inside the transport. Outer TLS setup precedes the inner handshake. By default the inner handshake uses the established carrier, except for the optional WebSocket first-flight extension below.
+
+A WebSocket client MAY offer a nonempty prefix of the inner byte stream (Section 3.2) in `Sec-WebSocket-Protocol: hikyaku-ef, <payload>`. The offer consists of exactly two tokens: the case-sensitive marker `hikyaku-ef` and the prefix encoded as unpadded base64url ([RFC 4648](https://www.rfc-editor.org/rfc/rfc4648), Section 5), at most 4096 encoded bytes (3072 raw bytes). The server parses the comma-separated list across all header lines. A server that supports the extension MUST reject a malformed offer containing the marker with HTTP 400.
+
+To accept the prefix, the server selects only `hikyaku-ef` in its HTTP 101 response (never the payload token) and delivers the decoded prefix to the inner protocol before any frame payload bytes. The client MUST NOT send any frames before validating the 101, and MUST reject a selected subprotocol other than the exact marker it offered. If the marker is selected, the client sends only bytes after the prefix as frame payloads. If no subprotocol is selected, the client sends the entire buffered byte stream as frame payloads, starting with the prefix. This fallback works with servers that ignore the offer, without changing the inner protocol or its replay protection.
 
 ### 1.1. Conventions and Terms
 

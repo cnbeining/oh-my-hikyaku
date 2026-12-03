@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -87,14 +89,63 @@ func (s wsControlState) String() string {
 	}
 }
 
+type wsUpgradeState uint8
+
+const (
+	wsUpgradeOpen wsUpgradeState = iota
+	wsUpgradePending
+	wsUpgradeSent
+	wsUpgradeFailed
+)
+
+// Leave time for the client's 10 ms requestDelay to coalesce the app's first write.
+const wsEarlyHold = 25 * time.Millisecond
+
+const wsEarlyQueueLimit = 256 << 10
+
+// The upgrade state and buffered writes belong to writeMu.
+type wsClientFlight struct {
+	state      wsUpgradeState
+	path, host string
+	timer      *time.Timer
+	watchdog   *time.Timer
+	done       chan struct{} // publishes r or err to all waiters
+	reportOnce sync.Once
+	report     func(time.Time, bool)
+	err        error
+	early      []byte
+	headerLen  int
+}
+
+func newPendingWSConn(conn net.Conn, path, host string, deadline time.Time, report func(time.Time, bool)) *wsConn {
+	u := &wsClientFlight{state: wsUpgradePending, path: path, host: host, done: make(chan struct{}), report: report}
+	c := &wsConn{Conn: conn, client: true, flight: u}
+	if !deadline.IsZero() {
+		c.writeMu.Lock()
+		u.watchdog = time.AfterFunc(time.Until(deadline), func() { c.abortUpgrade(os.ErrDeadlineExceeded) })
+		c.writeMu.Unlock()
+	}
+	return c
+}
+
+func (u *wsClientFlight) reportResult(received time.Time, accepted bool) {
+	var report func(time.Time, bool)
+	u.reportOnce.Do(func() { report, u.report = u.report, nil })
+	if report != nil {
+		report(received, accepted)
+	}
+}
+
 var errWSPeerClose = errors.New("WebSocket peer sent Close")
 
 type wsConn struct {
 	net.Conn
 	client bool
+	flight *wsClientFlight
 
 	readMu     sync.Mutex
 	r          *bufio.Reader
+	prefix     []byte
 	message    wsMessageState
 	remaining  uint64
 	mask       [4]byte
@@ -133,6 +184,29 @@ func (c *wsConn) lifecycleState() wsLifecycleState {
 }
 
 func (c *wsConn) Close() error {
+	if c.flight != nil {
+		return c.abortUpgrade(net.ErrClosed)
+	}
+	return c.closeRaw()
+}
+
+func (c *wsConn) abortUpgrade(cause error) error {
+	// Interrupt any GET, 101 or frame I/O before taking the writer lock.
+	err := c.closeRaw()
+	c.writeMu.Lock()
+	u := c.flight
+	pending := u.state == wsUpgradePending
+	if pending || u.state == wsUpgradeSent {
+		c.failUpgrade(cause)
+	}
+	c.writeMu.Unlock()
+	if pending {
+		u.reportResult(time.Time{}, false)
+	}
+	return err
+}
+
+func (c *wsConn) closeRaw() error {
 	c.closeOnce.Do(func() {
 		c.transitionState(wsStateClosed)
 		c.closeErr = c.Conn.Close()
@@ -145,6 +219,27 @@ func (c *wsConn) Read(p []byte) (int, error) {
 	defer c.readMu.Unlock()
 	if c.readErr != nil || len(p) == 0 {
 		return 0, c.readErr
+	}
+	if u := c.flight; u != nil {
+		select {
+		case <-u.done:
+		default:
+			c.writeMu.Lock()
+			c.armUpgrade(false)
+			c.writeMu.Unlock()
+			<-u.done
+		}
+		if u.err != nil {
+			return 0, u.err
+		}
+	}
+	if len(c.prefix) != 0 {
+		n := copy(p, c.prefix)
+		c.prefix = c.prefix[n:]
+		if len(c.prefix) == 0 {
+			c.prefix = nil
+		}
+		return n, nil
 	}
 	for c.remaining == 0 {
 		if err := c.nextFrame(); err != nil {
@@ -352,6 +447,28 @@ func wsMask(p []byte, key [4]byte, offset int) {
 func (c *wsConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.flushControlsAndUnlock()
+	if u := c.flight; u != nil && u.state != wsUpgradeOpen {
+		if u.err != nil || len(p) == 0 {
+			return 0, u.err
+		}
+		if len(p) <= wsEarlyQueueLimit-len(u.early) {
+			u.early = append(u.early, p...)
+			c.armUpgrade(len(u.early) >= wsEarlyRawCap)
+			return len(p), nil
+		}
+		// Keep this whole write out of the queue to preserve its frame order.
+		c.armUpgrade(true)
+		c.writeMu.Unlock()
+		<-u.done
+		c.writeMu.Lock()
+		if u.err != nil {
+			return 0, u.err
+		}
+	}
+	return c.writeFrames(p)
+}
+
+func (c *wsConn) writeFrames(p []byte) (int, error) {
 	if c.writeErr != nil {
 		return 0, c.writeErr
 	}
@@ -368,6 +485,90 @@ func (c *wsConn) Write(p []byte) (int, error) {
 		p = p[n:]
 	}
 	return written, nil
+}
+
+// armUpgrade, sendUpgrade and failUpgrade require writeMu.
+func (c *wsConn) armUpgrade(immediate bool) {
+	u := c.flight
+	if u.state != wsUpgradePending {
+		return
+	}
+	if u.timer != nil {
+		if immediate && u.timer.Stop() {
+			u.timer.Reset(0)
+		}
+		return
+	}
+	delay := wsEarlyHold
+	if immediate {
+		delay = 0
+	}
+	u.timer = time.AfterFunc(delay, func() {
+		c.writeMu.Lock()
+		err := c.sendUpgrade()
+		c.writeMu.Unlock()
+		if err != nil {
+			u.reportResult(time.Time{}, false)
+		}
+	})
+}
+
+func (c *wsConn) sendUpgrade() error {
+	u := c.flight
+	if u.state != wsUpgradePending {
+		return nil
+	}
+	key, prefixLen, err := writeWSRequest(c.Conn, u.path, u.host, u.early)
+	if err != nil {
+		return c.failUpgrade(err)
+	}
+	u.state, u.headerLen = wsUpgradeSent, prefixLen
+	go c.finishUpgrade(key)
+	return nil
+}
+
+func (c *wsConn) failUpgrade(err error) error {
+	u := c.flight
+	if u.watchdog != nil && !u.watchdog.Stop() {
+		err = os.ErrDeadlineExceeded
+	}
+	if u.timer != nil {
+		u.timer.Stop()
+	}
+	u.state, u.err, u.early = wsUpgradeFailed, err, nil
+	c.transitionState(wsStateFailed)
+	c.closeRaw()
+	close(u.done)
+	return err
+}
+
+func (c *wsConn) finishUpgrade(key string) {
+	u := c.flight
+	r, accepted, err := readWSResponse(c.Conn, key, u.headerLen != 0)
+	var received time.Time
+	if err == nil {
+		received = time.Now()
+	}
+	c.writeMu.Lock()
+	if u.state == wsUpgradeSent {
+		if err == nil {
+			if accepted {
+				u.early = u.early[u.headerLen:]
+			}
+			_, err = c.writeFrames(u.early)
+		}
+		if err != nil {
+			c.failUpgrade(err)
+		} else if u.watchdog != nil && !u.watchdog.Stop() {
+			c.failUpgrade(os.ErrDeadlineExceeded)
+		} else {
+			c.r = r
+			u.early, u.state = nil, wsUpgradeOpen
+			close(u.done)
+		}
+	}
+	c.writeMu.Unlock()
+	u.reportResult(received, accepted)
 }
 
 // writeFrame holds the header and payload together so even a large client write
@@ -400,7 +601,7 @@ func (c *wsConn) writeFrame(op byte, p []byte) (int, error) {
 	if err != nil {
 		c.writeErr = err
 		c.transitionState(wsStateFailed)
-		c.Close() // another frame cannot follow an incomplete one
+		c.closeRaw() // another frame cannot follow an incomplete one
 	}
 	return max(0, n-header), err
 }

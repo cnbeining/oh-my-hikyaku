@@ -280,7 +280,7 @@ func startConfiguredE2EServer(t *testing.T, mode, settings string) (addr, pin st
 	return addr, pin
 }
 
-func startConfiguredE2EClient(t *testing.T, bin, server, mode, settings, rejection string) socksClient {
+func startConfiguredE2EClient(t *testing.T, bin, server, mode, settings, readyLog string) socksClient {
 	t.Helper()
 	config := writeE2EConfig(t, fmt.Sprintf("listen: 127.0.0.1:0\nserver: %q\npsk: %s\ncarriers: 1\ntransport: %s\n", server, e2ePSK, mode)+settings)
 	var client socksClient
@@ -288,25 +288,29 @@ func startConfiguredE2EClient(t *testing.T, bin, server, mode, settings, rejecti
 		if _, addr, ok := strings.Cut(line, "SOCKS5 listening on "); ok {
 			client.addr = addr
 		}
-		return client.addr != "" && (rejection == "" || strings.Contains(line, rejection))
+		return client.addr != "" && (readyLog == "" || strings.Contains(line, readyLog))
 	})
 	return client
 }
 
 func TestE2ETLSAutoCertAndPin(t *testing.T) {
-	checkE2EAutoCert(t, "tls", "")
+	checkE2EAutoCert(t, "tls", "", "")
 }
 
 func TestE2EWebSocketOverTLS(t *testing.T) {
-	checkE2EAutoCert(t, "ws", "ws: {path: /ws/}\n")
+	checkE2EAutoCert(t, "ws", "ws: {path: /ws/, early_data: false}\n", "early_data=false")
 }
 
-func checkE2EAutoCert(t *testing.T, mode, ws string) {
+func TestE2EWebSocketEarlyData(t *testing.T) {
+	checkE2EAutoCert(t, "ws", "ws: {path: /ws/, early_data: true}\n", "early_data=true")
+}
+
+func checkE2EAutoCert(t *testing.T, mode, clientWS, readyLog string) {
 	t.Helper()
-	server, pin := startConfiguredE2EServer(t, mode, "tls: {auto_cert: true}\n"+ws)
+	server, pin := startConfiguredE2EServer(t, mode, "tls: {auto_cert: true}\n")
 	bin := testutil.BuildBinary(t, "hikyaku-client")
-	settings := fmt.Sprintf("tls: {server_name: %s, pin: %q}\n", e2eSNI, pin) + ws
-	client := startConfiguredE2EClient(t, bin, server, mode, settings, "")
+	settings := fmt.Sprintf("tls: {server_name: %s, pin: %q}\n", e2eSNI, pin) + clientWS
+	client := startConfiguredE2EClient(t, bin, server, mode, settings, readyLog)
 	t.Run("fetch", func(t *testing.T) { checkE2EFetch(t, client, true) })
 	t.Run("udp", func(t *testing.T) { checkE2EUDPEcho(t, client) })
 }
