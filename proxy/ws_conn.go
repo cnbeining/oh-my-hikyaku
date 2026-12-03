@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -95,8 +96,10 @@ const (
 	wsUpgradePending
 	wsUpgradeSent
 	wsUpgradeFailed
-	wsEarlyHold = 10 * time.Millisecond
 )
+
+// Leave time for the client's 10 ms requestDelay to coalesce the app's first write.
+const wsEarlyHold = 25 * time.Millisecond
 
 // The upgrade state and buffered writes belong to writeMu.
 type wsClientFlight struct {
@@ -104,6 +107,7 @@ type wsClientFlight struct {
 	path, host string
 	deadline   time.Time
 	timer      *time.Timer
+	sent       chan struct{} // closed when leaving pending, including failure
 	once       sync.Once
 	reportOnce sync.Once
 	report     func(time.Time, bool)
@@ -111,6 +115,10 @@ type wsClientFlight struct {
 	key        string
 	early      []byte
 	headerLen  int
+}
+
+func newWSClientFlight(path, host string, deadline time.Time) *wsClientFlight {
+	return &wsClientFlight{state: wsUpgradePending, path: path, host: host, deadline: deadline, sent: make(chan struct{})}
 }
 
 func (u *wsClientFlight) reportResult(received time.Time, accepted bool) {
@@ -450,18 +458,25 @@ func (c *wsConn) bufferUpgrade(p []byte) (int, error) {
 			if err := c.sendUpgrade(); err != nil {
 				return 0, err
 			}
-		} else if u.timer == nil {
-			u.timer = time.AfterFunc(wsEarlyHold, func() {
-				c.writeMu.Lock()
-				defer c.writeMu.Unlock()
-				c.sendUpgrade() // failure wakes Read and is sticky
-			})
+		} else {
+			c.armUpgrade()
 		}
 	}
 	return len(p), nil
 }
 
-// sendUpgrade and failUpgrade require writeMu.
+// armUpgrade, sendUpgrade and failUpgrade require writeMu.
+func (c *wsConn) armUpgrade() {
+	u := c.flight
+	if u.state == wsUpgradePending && u.timer == nil {
+		u.timer = time.AfterFunc(wsEarlyHold, func() {
+			c.writeMu.Lock()
+			defer c.writeMu.Unlock()
+			c.sendUpgrade() // failure wakes Read and is sticky
+		})
+	}
+}
+
 func (c *wsConn) sendUpgrade() error {
 	u := c.flight
 	if u.state != wsUpgradePending {
@@ -470,13 +485,22 @@ func (c *wsConn) sendUpgrade() error {
 	if u.timer != nil {
 		u.timer.Stop()
 	}
+	if !u.deadline.IsZero() {
+		if err := c.Conn.SetWriteDeadline(u.deadline); err != nil {
+			return c.failUpgrade(err)
+		}
+	}
 	u.headerLen = min(len(u.early), wsEarlyRawCap)
 	var err error
 	u.key, err = writeWSRequest(c.Conn, u.path, u.host, u.early[:u.headerLen])
+	if err == nil && !u.deadline.IsZero() {
+		err = c.Conn.SetWriteDeadline(time.Time{})
+	}
 	if err != nil {
 		return c.failUpgrade(err)
 	}
 	u.state = wsUpgradeSent
+	close(u.sent)
 	return nil
 }
 
@@ -488,18 +512,45 @@ func (c *wsConn) failUpgrade(err error) error {
 	if u.timer != nil {
 		u.timer.Stop()
 	}
+	pending := u.state == wsUpgradePending
 	u.state, u.err, u.early = wsUpgradeFailed, err, nil
+	if pending {
+		close(u.sent)
+	}
 	c.transitionState(wsStateFailed)
 	c.closeRaw()
 	return err
 }
 
-func (c *wsConn) finishUpgrade() error {
+func (c *wsConn) awaitUpgradeRequest() error {
 	u := c.flight
 	c.writeMu.Lock()
-	err := c.sendUpgrade()
+	c.armUpgrade()
 	c.writeMu.Unlock()
-	if err != nil {
+
+	var deadline <-chan time.Time
+	if !u.deadline.IsZero() {
+		timer := time.NewTimer(time.Until(u.deadline))
+		defer timer.Stop()
+		deadline = timer.C
+	}
+	var expired bool
+	select {
+	case <-u.sent:
+	case <-deadline:
+		expired = true
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if expired {
+		return c.failUpgrade(os.ErrDeadlineExceeded)
+	}
+	return u.err
+}
+
+func (c *wsConn) finishUpgrade() error {
+	u := c.flight
+	if err := c.awaitUpgradeRequest(); err != nil {
 		u.reportResult(time.Time{}, false)
 		return err
 	}

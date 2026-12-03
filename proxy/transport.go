@@ -520,7 +520,7 @@ func (t *ClientTransport) WrapDial(ctx context.Context, raw net.Conn, report fun
 	}
 	if t.wsEarly {
 		deadline, _ := ctx.Deadline()
-		u := &wsClientFlight{state: wsUpgradePending, path: t.path, host: t.host, deadline: deadline}
+		u := newWSClientFlight(t.path, t.host, deadline)
 		if report != nil {
 			u.report = func(at time.Time, accepted bool) { report(tlsElapsed, at, accepted) }
 		}

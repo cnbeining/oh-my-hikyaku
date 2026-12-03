@@ -17,6 +17,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xtaci/smux"
 )
 
 const wireWSRequest = "GET /stream HTTP/1.1\r\nHost: carrier.test\r\nUpgrade: WebSocket\r\nConnection: keep-alive, UpGrAdE\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
@@ -203,7 +205,7 @@ func TestWireWSEarlyFlight(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, peer := transportTCP(t)
-			c := &wsConn{Conn: raw, client: true, flight: &wsClientFlight{state: wsUpgradePending, path: "/stream", host: "carrier.test"}}
+			c := &wsConn{Conn: raw, client: true, flight: newWSClientFlight("/stream", "carrier.test", time.Time{})}
 			p := append(bytes.Repeat([]byte{0, 0xfe, 0xff}, wsEarlyRawCap/3), bytes.Repeat([]byte{9}, tc.size-wsEarlyRawCap)...)
 			wireWSSend(t, c, p)
 			req, reply := wireWSOffer(t, peer)
@@ -240,7 +242,7 @@ func TestWireWSEarlyFlight(t *testing.T) {
 
 func TestWireWSHandshakeBeforeClientReads101(t *testing.T) {
 	raw, peer := transportTCP(t)
-	c := &wsConn{Conn: raw, client: true, flight: &wsClientFlight{state: wsUpgradePending, path: "/stream", host: "carrier.test"}}
+	c := &wsConn{Conn: raw, client: true, flight: newWSClientFlight("/stream", "carrier.test", time.Time{})}
 	psk := newPSK()
 	client, err := ClientHandshake(c, psk)
 	if err != nil {
@@ -263,6 +265,85 @@ func TestWireWSHandshakeBeforeClientReads101(t *testing.T) {
 	transportMessage(t, client, server, "response")
 	if !client.Acked() {
 		t.Fatal("server acknowledgement not authenticated")
+	}
+}
+
+func TestWireWSEarlyFlightIncludesStreamRequest(t *testing.T) {
+	raw, peer := transportTCP(t)
+	c := &wsConn{Conn: raw, client: true, flight: newWSClientFlight("/stream", "carrier.test", time.Time{})}
+	observed := &transportReadSignal{Conn: c, reading: make(chan struct{})}
+	psk := newPSK()
+	pc, err := ClientHandshake(observed, psk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := smux.Client(pc, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	<-observed.reading // smux asks for the acknowledgement before a stream opens.
+	stream, err := session.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const request = "first stream request and app bytes"
+	time.Sleep(10 * time.Millisecond) // client requestDelay
+	wireWSSend(t, stream, []byte(request))
+	req, reply := wireWSOffer(t, peer)
+	prefix, err := wsEarlyPrefix(req.Header)
+	if err != nil || len(prefix) <= saltSize+35 {
+		t.Fatalf("header contained %d bytes, want hello plus stream data: %v", len(prefix), err)
+	}
+	wireWSSend(t, peer, []byte(wsTestHeader(reply, wsEarlyMarker)))
+	// Read the SYN and PSH from the decoded prefix alone, never the socket.
+	ws := &wsConn{Conn: peer, r: bufio.NewReader(bytes.NewReader(nil)), prefix: prefix}
+	server, err := ServerHandshake(ws, psk, NewReplayFilter())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const smuxHeaders = 2 * 8
+	if got := wireWSRead(t, server, smuxHeaders+len(request)); string(got[smuxHeaders:]) != request {
+		t.Fatalf("missing stream request in header: %q", got)
+	}
+}
+
+func TestWireWSReadBeforeWrite(t *testing.T) {
+	raw, peer := transportTCP(t)
+	c := &wsConn{Conn: raw, client: true, flight: newWSClientFlight("/stream", "carrier.test", time.Time{})}
+	done := make(chan error, 1)
+	started := time.Now()
+	go func() { _, err := io.ReadFull(c, make([]byte, 1)); done <- err }()
+	req, reply := wireWSOffer(t, peer)
+	if time.Since(started) < wsEarlyHold || req.Header.Get("Sec-WebSocket-Protocol") != "" {
+		t.Fatal("read before write should send a plain upgrade only after the hold")
+	}
+	wireWSSend(t, peer, append([]byte(reply), wireWSShort(0x82, false, "x")...))
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWireWSDialDeadlineBeforeGETSent(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wait time.Duration
+	}{
+		{"during hold", -time.Millisecond},
+		{"blocked GET", 2 * wsEarlyHold},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, peer := net.Pipe() // No reader: a GET cannot finish writing.
+			defer peer.Close()
+			c := &wsConn{Conn: raw, client: true, flight: newWSClientFlight("/stream", "carrier.test", time.Now().Add(tc.wait))}
+			defer c.Close()
+			if _, err := c.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Read: %v, want upgrade deadline", err)
+			}
+			if _, err := c.Write([]byte("late")); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("Write: %v, want sticky upgrade deadline", err)
+			}
+		})
 	}
 }
 
