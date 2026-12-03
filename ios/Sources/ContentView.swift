@@ -32,7 +32,6 @@ final class TunnelController: ObservableObject {
         cfg.httpListen = httpListen.trimmingCharacters(in: .whitespacesAndNewlines)
         cfg.server = server.trimmingCharacters(in: .whitespacesAndNewlines)
         cfg.psk = psk
-        cfg.carriers = 1
         cfg.transport = transport
         cfg.sni = sni.trimmingCharacters(in: .whitespacesAndNewlines)
         cfg.verifyName = verifyName.trimmingCharacters(in: .whitespacesAndNewlines)

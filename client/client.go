@@ -13,13 +13,14 @@ import (
 )
 
 type Options struct {
-	Server      string // host:port
-	PSK         []byte
-	Carriers    int                                                     // <= 0 uses DefaultCarriers
-	Transport   *proxy.ClientTransport                                  // nil selects raw TCP
-	DialContext func(context.Context, string, string) (net.Conn, error) // nil uses net.Dialer; must honor cancellation
-	MuxConfig   *smux.Config                                            // nil uses DefaultMuxConfig
-	Logf        func(string, ...any)                                    // nil uses log.Printf
+	Server       string // host:port
+	PSK          []byte
+	Carriers     int                                                     // <= 0 uses DefaultCarriers
+	WarmCarriers int                                                     // 0 uses the build profile; negative warms one; capped at Carriers
+	Transport    *proxy.ClientTransport                                  // nil selects raw TCP
+	DialContext  func(context.Context, string, string) (net.Conn, error) // nil uses net.Dialer; must honor cancellation
+	MuxConfig    *smux.Config                                            // nil uses DefaultMuxConfig
+	Logf         func(string, ...any)                                    // nil uses log.Printf
 }
 
 type Client struct{ pool *pool }
@@ -33,6 +34,9 @@ func New(opts Options) (*Client, error) {
 	opts.Transport = transport
 	if opts.Carriers <= 0 {
 		opts.Carriers = DefaultCarriers()
+	}
+	if opts.WarmCarriers == 0 {
+		opts.WarmCarriers = defaultWarmCarriers
 	}
 	if opts.MuxConfig == nil {
 		opts.MuxConfig = DefaultMuxConfig()
@@ -71,7 +75,7 @@ func clientTransport(server string, psk []byte, transport *proxy.ClientTransport
 	}
 }
 
-// Warm starts opening the first carrier in the background.
+// Warm starts opening the configured warm carriers in the background.
 func (c *Client) Warm() { c.pool.warm() }
 
 // DialTCP opens a stream without waiting for the destination's reply. The returned

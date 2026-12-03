@@ -53,7 +53,7 @@ type Tunnel struct {
 	conns         map[*net.TCPConn]struct{}
 }
 
-// Start binds the local listeners and warms the first carrier in the background.
+// Start binds the local listeners and warms carriers in the background.
 func Start(cfg *Config) (*Tunnel, error) {
 	transport, err := makeTransport(cfg)
 	if err != nil {

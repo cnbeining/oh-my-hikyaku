@@ -8,7 +8,7 @@
 - **Decoupled TLS identity:** independent `-server` dial target, wire `server_name` (`-tls-sni`), and `verify_name`, with optional `ca`, SPKI `pin: sha256/...`, or explicit `insecure: true`. AnyTLS-style `auto_cert: true` persists a server identity and prints its SPKI pin on startup.
 - **Strict YAML and reload:** `-config` uses defaults < YAML < CLI overrides; `SIGHUP` reloads settings while old client carriers drain.
 - **Explicit state machines:** `WSConnFSM`, `AEADReadFSM`/`AEADWriteFSM`, `CarrierFSM`/`preludeState`, `ReplayStreamFSM`, and `ServerLifecycleFSM` decouple ownership across carrier, replay, and shutdown lifecycles.
-- **Embeddable packages:** `client/` and `mobile/`, plus an iOS `with_low_memory` profile with 8 MiB / 128 KiB smux windows, one carrier, and a 24 MiB Go memory limit.
+- **Embeddable packages:** `client/` and `mobile/`, plus an iOS `with_low_memory` profile with 8 MiB per-carrier / 1 MiB per-stream smux windows, two pre-opened carriers, and a 48 MiB Go soft memory limit.
 - **Native iOS local proxy:** the zero-extension SwiftUI app provides SOCKS5 and HTTP proxies, silent-audio background keep-alive, and live SNI reload for use with Shadowrocket or the iOS Wi-Fi HTTP proxy.
 
 Upstream features include:
@@ -108,7 +108,7 @@ curl --socks5-hostname 127.0.0.1:11080 https://example.com
 | `-listen` | `127.0.0.1:1080` | SOCKS5 listen address |
 | `-server` | (required) | Server address, `host:port` |
 | `-psk` | (required) | Pre-shared key, the same as the server's |
-| `-carriers` | `4` (`1` with `with_low_memory`) | Maximum number of active connections to the server (at least 1) |
+| `-carriers` | `4` (`2` with `with_low_memory`) | Maximum number of active connections to the server (at least 1) |
 | `-transport` | `raw` | Carrier transport: `raw`, `tls`, or `ws` |
 | `-tls-sni` | empty | Outer TLS SNI; defaults to the server host if it is a DNS name |
 | `-tls-verify-name` | empty | Certificate verification name; defaults to the server host |
