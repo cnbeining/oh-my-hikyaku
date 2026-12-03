@@ -205,7 +205,7 @@ func TestWireWSEarlyFlight(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, peer := transportTCP(t)
-			c := &wsConn{Conn: raw, client: true, flight: newWSClientFlight("/stream", "carrier.test", time.Time{})}
+			c := newPendingWSConn(raw, "/stream", "carrier.test", time.Time{}, nil)
 			p := append(bytes.Repeat([]byte{0, 0xfe, 0xff}, wsEarlyRawCap/3), bytes.Repeat([]byte{9}, tc.size-wsEarlyRawCap)...)
 			wireWSSend(t, c, p)
 			req, reply := wireWSOffer(t, peer)
@@ -228,13 +228,14 @@ func TestWireWSEarlyFlight(t *testing.T) {
 				p = p[wsEarlyRawCap:]
 			}
 			wireWSSend(t, peer, append([]byte(reply), wireWSShort(0x82, false, "ack")...))
-			if got := string(wireWSRead(t, c, 3)); got != "ack" {
-				t.Fatalf("read %q, want ack", got)
-			}
+			// Even a write-only client must send the queued frames after 101.
 			s := &wsConn{Conn: peer, r: bufio.NewReader(peer)}
 			want := append(p, "late"...)
 			if got := wireWSRead(t, s, len(want)); !bytes.Equal(got, want) {
 				t.Fatalf("bad framed remainder: got %d bytes, want %d", len(got), len(want))
+			}
+			if got := string(wireWSRead(t, c, 3)); got != "ack" {
+				t.Fatalf("read %q, want ack", got)
 			}
 		})
 	}
@@ -242,7 +243,7 @@ func TestWireWSEarlyFlight(t *testing.T) {
 
 func TestWireWSHandshakeBeforeClientReads101(t *testing.T) {
 	raw, peer := transportTCP(t)
-	c := &wsConn{Conn: raw, client: true, flight: newWSClientFlight("/stream", "carrier.test", time.Time{})}
+	c := newPendingWSConn(raw, "/stream", "carrier.test", time.Time{}, nil)
 	psk := newPSK()
 	client, err := ClientHandshake(c, psk)
 	if err != nil {
@@ -270,7 +271,7 @@ func TestWireWSHandshakeBeforeClientReads101(t *testing.T) {
 
 func TestWireWSEarlyFlightIncludesStreamRequest(t *testing.T) {
 	raw, peer := transportTCP(t)
-	c := &wsConn{Conn: raw, client: true, flight: newWSClientFlight("/stream", "carrier.test", time.Time{})}
+	c := newPendingWSConn(raw, "/stream", "carrier.test", time.Time{}, nil)
 	observed := &transportReadSignal{Conn: c, reading: make(chan struct{})}
 	psk := newPSK()
 	pc, err := ClientHandshake(observed, psk)
@@ -310,7 +311,7 @@ func TestWireWSEarlyFlightIncludesStreamRequest(t *testing.T) {
 
 func TestWireWSReadBeforeWrite(t *testing.T) {
 	raw, peer := transportTCP(t)
-	c := &wsConn{Conn: raw, client: true, flight: newWSClientFlight("/stream", "carrier.test", time.Time{})}
+	c := newPendingWSConn(raw, "/stream", "carrier.test", time.Time{}, nil)
 	done := make(chan error, 1)
 	started := time.Now()
 	go func() { _, err := io.ReadFull(c, make([]byte, 1)); done <- err }()
@@ -335,13 +336,142 @@ func TestWireWSDialDeadlineBeforeGETSent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, peer := net.Pipe() // No reader: a GET cannot finish writing.
 			defer peer.Close()
-			c := &wsConn{Conn: raw, client: true, flight: newWSClientFlight("/stream", "carrier.test", time.Now().Add(tc.wait))}
+			c := newPendingWSConn(raw, "/stream", "carrier.test", time.Now().Add(tc.wait), nil)
 			defer c.Close()
 			if _, err := c.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
 				t.Fatalf("Read: %v, want upgrade deadline", err)
 			}
 			if _, err := c.Write([]byte("late")); !errors.Is(err, os.ErrDeadlineExceeded) {
 				t.Fatalf("Write: %v, want sticky upgrade deadline", err)
+			}
+		})
+	}
+}
+
+func TestWireWSWatchdogInterruptsFlush(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	if err := peer.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	c := newPendingWSConn(raw, "/stream", "carrier.test", time.Now().Add(500*time.Millisecond), nil)
+	defer c.Close()
+	wireWSSend(t, c, []byte("hello"))
+	wireWSSend(t, peer, []byte(wireWSReply(t, peer)))
+	// The peer has sent 101 but never reads the fallback frame.
+	done := make(chan error, 1)
+	go func() { _, err := c.Read(make([]byte, 1)); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("Read: %v, want watchdog deadline", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Read remained blocked after the watchdog deadline")
+	}
+}
+
+func TestWireWSUpgradePreservesReadDeadline(t *testing.T) {
+	raw, peer := transportTCP(t)
+	c := newPendingWSConn(raw, "/stream", "carrier.test", time.Now().Add(5*time.Second), nil)
+	defer c.Close()
+	deadline := time.Now().Add(500 * time.Millisecond)
+	if err := c.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	wireWSSend(t, c, []byte("hello"))
+	wireWSSend(t, peer, []byte(wsTestHeader(wireWSReply(t, peer), wsEarlyMarker)))
+	done := make(chan error, 1)
+	go func() { _, err := c.Read(make([]byte, 1)); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) || time.Now().Before(deadline) {
+			t.Fatalf("Read: %v, want caller's deadline", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("caller read deadline was cleared")
+	}
+}
+
+func TestWireWSEarlyQueueBackpressure(t *testing.T) {
+	raw, peer := transportTCP(t)
+	c := newPendingWSConn(raw, "/stream", "carrier.test", time.Time{}, nil)
+	defer c.Close()
+	p := bytes.Repeat([]byte("x"), wsEarlyQueueLimit)
+	wireWSSend(t, c, p)
+	reply := wireWSReply(t, peer)
+	started, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		close(started)
+		_, err := c.Write([]byte("y"))
+		done <- err
+	}()
+	<-started
+	select {
+	case err := <-done:
+		t.Fatalf("write beyond queue limit returned before 101: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+	wireWSSend(t, peer, []byte(wsTestHeader(reply, wsEarlyMarker)))
+	s := &wsConn{Conn: peer, r: bufio.NewReader(peer)}
+	want := append(p[wsEarlyRawCap:], 'y')
+	if got := wireWSRead(t, s, len(want)); !bytes.Equal(got, want) {
+		t.Fatal("queued frames and blocked write arrived out of order")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWireWSReportCanClose(t *testing.T) {
+	raw, peer := transportTCP(t)
+	done := make(chan error, 1)
+	var c *wsConn
+	c = newPendingWSConn(raw, "/stream", "carrier.test", time.Time{}, func(_ time.Time, accepted bool) {
+		if !accepted {
+			done <- errors.New("offer not accepted")
+			return
+		}
+		done <- c.Close()
+	})
+	wireWSSend(t, c, []byte("hello"))
+	wireWSSend(t, peer, []byte(wsTestHeader(wireWSReply(t, peer), wsEarlyMarker)))
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("report callback deadlocked calling Close")
+	}
+}
+
+func TestWireWSEarlyOfferFitsHeaderBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		room    int
+		offered bool
+	}{
+		{"shrink", 100, true},
+		{"omit", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, peer := transportTCP(t)
+			path := "/" + strings.Repeat("p", wsHeaderLimit-len(wireWSRequest)-tc.room)
+			c := newPendingWSConn(raw, path, "carrier.test", time.Time{}, nil)
+			defer c.Close()
+			p := bytes.Repeat([]byte("x"), wsEarlyRawCap)
+			wireWSSend(t, c, p)
+			s, err := serverWSUpgrade(peer, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prefix := s.(*wsConn).prefix
+			if (len(prefix) != 0) != tc.offered || len(prefix) >= wsEarlyRawCap {
+				t.Fatalf("unexpected prefix length %d", len(prefix))
+			}
+			if got := wireWSRead(t, s, len(p)); !bytes.Equal(got, p) {
+				t.Fatal("header prefix and frames did not preserve bytes")
 			}
 		})
 	}

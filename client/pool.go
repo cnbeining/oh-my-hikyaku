@@ -419,6 +419,13 @@ func (p *pool) dialCarrier(snap dialSnapshot, state carrierState) (*carrier, err
 	return nil, err
 }
 
+type dialCloseConn struct {
+	net.Conn
+	close func() error
+}
+
+func (c *dialCloseConn) Close() error { return c.close() }
+
 func (p *pool) handshake(snap dialSnapshot) (*proxy.Conn, error) {
 	ctx, cancel := context.WithTimeout(p.ctx, dialTimeout)
 	defer cancel()
@@ -436,7 +443,8 @@ func (p *pool) handshake(snap dialSnapshot) (*proxy.Conn, error) {
 		report(0, time.Time{}, false)
 		return nil, fmt.Errorf("tcp dial: %w", err)
 	}
-	// The Hikyaku hello is a blocking write even after the outer handshake.
+	// Cancellation and transport cleanup can both close the socket.
+	raw = &dialCloseConn{Conn: raw, close: sync.OnceValue(raw.Close)}
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() { raw.Close(); close(interrupted) })
 	conn, err := snap.transport.WrapDial(ctx, raw, report)

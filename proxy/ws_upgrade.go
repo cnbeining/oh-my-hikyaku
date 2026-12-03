@@ -65,7 +65,7 @@ func validateWSHost(host string) error {
 }
 
 func clientWSUpgrade(conn net.Conn, path, host string) (net.Conn, error) {
-	key, err := writeWSRequest(conn, path, host, nil)
+	key, _, err := writeWSRequest(conn, path, host, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -76,23 +76,26 @@ func clientWSUpgrade(conn net.Conn, path, host string) (net.Conn, error) {
 	return &wsConn{Conn: conn, r: r, client: true}, nil
 }
 
-func writeWSRequest(conn net.Conn, path, host string, early []byte) (string, error) {
+func writeWSRequest(conn net.Conn, path, host string, early []byte) (string, int, error) {
 	var nonce [16]byte
 	rand.Read(nonce[:])
 	key := base64.StdEncoding.EncodeToString(nonce[:])
 	req := "GET " + path + " HTTP/1.1\r\nHost: " + host + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n"
-	if len(early) != 0 {
-		req += "Sec-WebSocket-Protocol: " + wsEarlyMarker + ", " + base64.RawURLEncoding.EncodeToString(early) + "\r\n"
+	if len(req)+2 > wsHeaderLimit {
+		return "", 0, errors.New("WebSocket request headers too large")
+	}
+	const offer = "Sec-WebSocket-Protocol: " + wsEarlyMarker + ", "
+	encodedBudget := max(0, min(wsEarlyCap, wsHeaderLimit-len(req)-len(offer)-4))
+	prefixLen := min(len(early), base64.RawURLEncoding.DecodedLen(encodedBudget))
+	if prefixLen != 0 {
+		req += offer + base64.RawURLEncoding.EncodeToString(early[:prefixLen]) + "\r\n"
 	}
 	req += "\r\n"
-	if len(req) > wsHeaderLimit {
-		return "", errors.New("WebSocket request headers too large")
-	}
 	n, err := io.WriteString(conn, req)
 	if n != len(req) && err == nil {
 		err = io.ErrShortWrite
 	}
-	return key, err
+	return key, prefixLen, err
 }
 
 func readWSResponse(conn net.Conn, key string, offered bool) (*bufio.Reader, bool, error) {

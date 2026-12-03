@@ -501,7 +501,7 @@ func (t *ClientTransport) Wrap(ctx context.Context, raw net.Conn) (net.Conn, err
 }
 
 // WrapDial reports TLS duration and the time of a validated 101 (zero if absent).
-// With a pending upgrade it reports from Read or Close; the callback may run asynchronously.
+// With a pending upgrade the callback may run asynchronously.
 func (t *ClientTransport) WrapDial(ctx context.Context, raw net.Conn, report func(time.Duration, time.Time, bool)) (net.Conn, error) {
 	if t.mode == TransportRaw {
 		if report != nil {
@@ -520,11 +520,11 @@ func (t *ClientTransport) WrapDial(ctx context.Context, raw net.Conn, report fun
 	}
 	if t.wsEarly {
 		deadline, _ := ctx.Deadline()
-		u := newWSClientFlight(t.path, t.host, deadline)
+		var wsReport func(time.Time, bool)
 		if report != nil {
-			u.report = func(at time.Time, accepted bool) { report(tlsElapsed, at, accepted) }
+			wsReport = func(at time.Time, accepted bool) { report(tlsElapsed, at, accepted) }
 		}
-		return &wsConn{Conn: conn, client: true, flight: u}, nil
+		return newPendingWSConn(conn, t.path, t.host, deadline, wsReport), nil
 	}
 	conn, err = upgradeContext(ctx, raw, func() (net.Conn, error) { return clientWSUpgrade(conn, t.path, t.host) })
 	if report != nil {

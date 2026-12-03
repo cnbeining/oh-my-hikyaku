@@ -681,7 +681,9 @@ func TestOpenStreamRetriesAnotherCarrier(t *testing.T) {
 	}
 	defer broken.session.Close()
 	// Its writes now fail while its reads, and so the carrier, stay up.
-	broken.conn.Conn.(*net.TCPConn).CloseWrite()
+	if err := broken.conn.Conn.(*dialCloseConn).Conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
 
 	p := newTestPool(t, testutil.StartServer(t, psk), []byte(psk), 2)
 	p.opened = 2 // the test supplies the carriers itself
@@ -805,6 +807,41 @@ func TestPingInterval(t *testing.T) {
 		if got := pingInterval(c.sinceData, c.sinceStream, c.streams); got != c.want {
 			t.Errorf("%s: %s, want %s", c.name, got, c.want)
 		}
+	}
+}
+
+type closeCountingDialConn struct {
+	net.Conn
+	closes atomic.Int32
+}
+
+func (c *closeCountingDialConn) Close() error {
+	c.closes.Add(1)
+	return c.Conn.Close()
+}
+
+func TestHandshakeCancellationClosesRawOnce(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer raw.Close()
+	defer peer.Close()
+	if err := peer.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	counted := &closeCountingDialConn{Conn: raw}
+	p := newPool("test", bytes.Repeat([]byte{1}, 32), 1)
+	defer p.cancel()
+	p.dialContext = func(context.Context, string, string) (net.Conn, error) { return counted, nil }
+	done := make(chan error, 1)
+	go func() { _, err := p.handshake(p.snap); done <- err }()
+	if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	p.cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("handshake: %v, want cancellation", err)
+	}
+	if n := counted.closes.Load(); n != 1 {
+		t.Fatalf("raw socket closed %d times, want once", n)
 	}
 }
 
