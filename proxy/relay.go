@@ -22,8 +22,9 @@ const (
 // end. A direction that ends cleanly half-closes where it was going, so the other
 // keeps flowing; one that ends in an error resets the local connection and, through
 // stream's Abort, the peer's end, so a cut-off transfer never looks complete. A
-// cancelled download stops too: the next write to the closed app fails.
-func Relay(local, stream net.Conn) {
+// cancelled download stops too: the next write to the closed app fails. Overhead
+// is the outer carrier framing cost in the direction written to stream.
+func Relay(local, stream net.Conn, overhead int) {
 	var once sync.Once
 	end := func(err error) {
 		once.Do(func() {
@@ -40,7 +41,7 @@ func Relay(local, stream net.Conn) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := copyDRS(stream, local); err != nil {
+		if err := copyDRS(stream, local, overhead); err != nil {
 			end(err)
 		} else {
 			closeWrite(stream)
@@ -68,11 +69,12 @@ func abort(conn net.Conn) {
 	}
 }
 
-func copyDRS(dst io.Writer, src io.Reader) error {
+func copyDRS(dst io.Writer, src io.Reader, overhead int) error {
 	// The buffer grows with the record-size ramp, so a connection that only ever sends
 	// small records keeps a small one.
-	buf := make([]byte, drsFirst)
-	limit := drsFirst
+	first := max(drsFirst-max(overhead, 0), 1)
+	buf := make([]byte, first)
+	limit := first
 	var lastWrite time.Time
 	for {
 		if cap(buf) < limit {
@@ -81,7 +83,7 @@ func copyDRS(dst io.Writer, src io.Reader) error {
 		n, err := src.Read(buf[:limit])
 		if n > 0 {
 			if time.Since(lastWrite) > drsIdleReset {
-				limit = drsFirst
+				limit = first
 			}
 			for p := buf[:n]; len(p) > 0; limit = min(limit+drsSegment, maxFramePayload) {
 				size := min(len(p), limit)

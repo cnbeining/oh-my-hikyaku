@@ -120,6 +120,9 @@ func TestTransportRoundTrips(t *testing.T) {
 			if client.Mode() != mode || server.Mode() != mode || server.UsesTLS() != (mode != TransportRaw) {
 				t.Fatal("unexpected transport mode or TLS status")
 			}
+			if mode != TransportRaw && (!client.tlsConfig.DynamicRecordSizingDisabled || !server.tlsConfig.DynamicRecordSizingDisabled) {
+				t.Fatal("carrier TLS must not split Hikyaku's frames with dynamic record sizing")
+			}
 			c, s := wrapTransportPair(t, client, server, true)
 			transportMessage(t, s, c, "up\x00\xff")
 			transportMessage(t, c, s, "down\x00\xff")

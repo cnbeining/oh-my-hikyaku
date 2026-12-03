@@ -167,7 +167,7 @@ func TestResetStreamStopsDial(t *testing.T) {
 	}
 	handled := make(chan struct{})
 	go func() {
-		out.handle(&resettable{Stream: accepted})
+		out.handle(&resettable{Stream: accepted}, 0)
 		close(handled)
 	}()
 	select {

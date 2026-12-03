@@ -283,11 +283,11 @@ func testCarrier(ctx context.Context, tr *proxy.ServerTransport, raw net.Conn, r
 		if err != nil {
 			return
 		}
-		wg.Go(func() { testRelay(stream) })
+		wg.Go(func() { testRelay(stream, pc.DRSOverhead()) })
 	}
 }
 
-func testRelay(stream *smux.Stream) {
+func testRelay(stream *smux.Stream, overhead int) {
 	defer stream.Close()
 	dst, udp, err := proxy.ReadRequest(stream)
 	if err != nil || proxy.WriteAck(stream) != nil {
@@ -301,7 +301,7 @@ func testRelay(stream *smux.Stream) {
 		}
 		defer origin.Close()
 		if proxy.WriteResult(stream, proxy.ResultOK, "") == nil {
-			proxy.Relay(origin, stream)
+			proxy.Relay(origin, stream, overhead)
 		}
 		return
 	}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SukkaW/hikyaku/client"
 	"github.com/SukkaW/hikyaku/proxy"
 )
 
@@ -81,7 +82,7 @@ func (t *Tunnel) connectHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := rw.Flush(); err != nil {
 		return
 	}
-	proxy.Relay(&bufferedConn{Conn: conn, reader: rw.Reader}, stream)
+	proxy.Relay(&bufferedConn{Conn: conn, reader: rw.Reader}, stream, client.DRSOverhead(stream))
 }
 
 func (t *Tunnel) forwardHTTP(w http.ResponseWriter, r *http.Request) {

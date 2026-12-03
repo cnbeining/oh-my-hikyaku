@@ -19,7 +19,6 @@ import (
 )
 
 const (
-	dialTimeout  = 5 * time.Second
 	minBackoff   = time.Second
 	maxBackoff   = 5 * time.Second
 	suspectAfter = 5 * time.Second
@@ -421,7 +420,7 @@ func (p *pool) dialCarrier(snap dialSnapshot, state carrierState) (*carrier, err
 }
 
 func (p *pool) handshake(snap dialSnapshot) (*proxy.Conn, error) {
-	ctx, cancel := context.WithTimeout(p.ctx, dialTimeout)
+	ctx, cancel := context.WithTimeout(p.ctx, p.dialTimeout(snap))
 	defer cancel()
 	raw, err := p.dialContext(ctx, "tcp", snap.server)
 	if err != nil {
