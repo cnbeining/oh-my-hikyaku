@@ -7,13 +7,18 @@ import (
 	"github.com/xtaci/smux"
 )
 
-func DefaultCarriers() int { return 1 }
+const (
+	defaultWarmCarriers   = 2
+	lowMemoryStreamWindow = 1 << 20
+)
+
+func DefaultCarriers() int { return 2 }
 
 // DefaultMuxConfig returns a fresh configuration for this build profile.
 func DefaultMuxConfig() *smux.Config {
 	c := proxy.MuxConfig()
-	// Leave carrier receive headroom when several streams stop reading.
 	c.MaxReceiveBuffer = 8 << 20
-	c.MaxStreamBuffer = 128 << 10
+	// A 6 Mbit/s GEO link at 700 ms RTT needs about 500 KiB in flight.
+	c.MaxStreamBuffer = lowMemoryStreamWindow
 	return c
 }

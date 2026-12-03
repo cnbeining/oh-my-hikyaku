@@ -10,5 +10,5 @@ import (
 var memoryProfile sync.Once
 
 func applyMemoryProfile() {
-	memoryProfile.Do(func() { debug.SetMemoryLimit(24 << 20) })
+	memoryProfile.Do(func() { debug.SetMemoryLimit(48 << 20) })
 }

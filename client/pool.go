@@ -179,6 +179,7 @@ type pool struct {
 	carriers    []*carrier
 	standby     []*carrier
 	opened      int
+	warmCount   int
 	changed     chan struct{} // closed and replaced whenever a carrier becomes usable
 	probing     atomic.Bool
 }
@@ -200,7 +201,8 @@ func newClientPool(opts Options) *pool {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &pool{ctx: ctx, cancel: cancel, dialContext: opts.DialContext, muxConfig: opts.MuxConfig, logf: opts.Logf,
 		snap:     dialSnapshot{server: opts.Server, psk: bytes.Clone(opts.PSK), transport: opts.Transport},
-		carriers: make([]*carrier, opts.Carriers), private: make(map[*carrier]struct{}), changed: make(chan struct{})}
+		carriers: make([]*carrier, opts.Carriers), warmCount: opts.WarmCarriers,
+		private: make(map[*carrier]struct{}), changed: make(chan struct{})}
 }
 
 func (p *pool) begin() bool {
@@ -250,13 +252,12 @@ func (p *pool) sleep(d time.Duration) bool {
 	}
 }
 
-// warm opens the first carrier before any request, so one that arrives a round trip
-// later finds it connected. Requests that arrive sooner wait for it as before and
-// still ride its first flight.
+// warm gets a head start on carrier handshakes before the first request.
 func (p *pool) warm() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.opened == 0 {
+	target := min(max(1, p.warmCount), len(p.carriers))
+	for p.opened < target && p.ctx.Err() == nil {
 		p.grow()
 	}
 }

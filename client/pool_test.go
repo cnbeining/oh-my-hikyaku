@@ -645,16 +645,58 @@ func TestPickSkipsGoingAway(t *testing.T) {
 }
 
 func TestPoolWarm(t *testing.T) {
-	psk := "warm-pool-test"
-	p := newTestPool(t, testutil.StartServer(t, psk), []byte(psk), 4)
-	p.warm()
-	waitFor(t, "the first carrier acknowledged without any request", func() bool { return p.acked() == 1 })
+	const psk = "warm-pool-test"
+	server := testutil.StartServer(t, psk)
+	for _, tc := range []struct {
+		name       string
+		warm, want int
+	}{
+		{"build default", 0, defaultWarmCarriers},
+		{"single", -1, 1},
+		{"capped", 5, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestClient(t, Options{Server: server, PSK: []byte(psk), Carriers: 4, WarmCarriers: tc.warm})
+			c.Warm()
+			c.Warm() // Repeated warm-up must not open additional slots.
+			p := c.pool
+			p.mu.Lock()
+			opened := p.opened
+			p.mu.Unlock()
+			if opened != tc.want {
+				t.Fatalf("opened %d slots, want %d", opened, tc.want)
+			}
+			waitFor(t, "warm carriers acknowledged without any request", func() bool { return p.acked() == tc.want })
+		})
+	}
+}
+
+func TestPoolWarmAndGrow(t *testing.T) {
+	const psk = "warm-grow-test"
+	c := newTestClient(t, Options{Server: testutil.StartServer(t, psk), PSK: []byte(psk), Carriers: 4, WarmCarriers: 2})
+	p := c.pool
+	c.Warm()
+	waitFor(t, "two warm carriers acknowledged without any request", func() bool { return p.acked() == 2 })
+
+	open := func() *carrierStream {
+		s, err := p.openStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { s.Close() })
+		return s
+	}
+	first := open()
 	p.mu.Lock()
 	opened := p.opened
 	p.mu.Unlock()
-	if opened != 1 {
-		t.Fatalf("opened %d slots, want 1", opened)
+	if opened != 2 {
+		t.Fatalf("opened %d slots with a warm carrier still in reserve, want 2", opened)
 	}
+	if second := open(); second.c == first.c {
+		t.Fatal("second stream shares a busy carrier instead of using the idle one")
+	}
+	waitFor(t, "a third carrier acknowledged to replace the used spare", func() bool { return p.acked() == 3 })
 }
 
 // A carrier that fails to open a stream after it was picked hands the request to the
